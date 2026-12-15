@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:mqtt_client/mqtt_client.dart';
 import 'package:mqtt_client/mqtt_server_client.dart';
+import 'package:uuid/uuid.dart';
 
 enum OpenRemoteMqttStatus {
   disconnected,
@@ -35,13 +36,22 @@ class OpenRemoteMqttException implements Exception {
 }
 
 class OpenRemoteMqttService {
-  OpenRemoteMqttService();
+  OpenRemoteMqttService({
+    this.includeConnectionDiagnostics = false,
+    bool useUniqueClientId = false,
+  }) : _clientIdSuffix = useUniqueClientId ? const Uuid().v4() : null;
+
+  final bool includeConnectionDiagnostics;
+  // Each current-flow session has its own ID, retained across all retries.
+  // Leave the legacy client ID unchanged unless explicitly enabled.
+  final String? _clientIdSuffix;
 
   final StreamController<OpenRemoteMqttState> _stateController =
       StreamController<OpenRemoteMqttState>.broadcast();
 
   MqttServerClient? _client;
   _OpenRemoteMqttConfig? _config;
+  String? _assetId;
   Timer? _reconnectTimer;
   bool _connectRequested = false;
   bool _connectInProgress = false;
@@ -59,11 +69,18 @@ class OpenRemoteMqttService {
 
   bool get isConnected => _state.isConnected;
 
-  Future<void> connect() async {
+  Future<void> connect({required String assetId}) async {
     if (_disposed || _connectInProgress || isConnected) {
       return;
     }
 
+    if (assetId.isEmpty || (_assetId != null && _assetId != assetId)) {
+      return;
+    }
+
+    // Bind this service to the manually selected asset, including retries and
+    // automatic reconnections. Both measurement and location topics use it.
+    _assetId ??= assetId;
     _connectRequested = true;
     _reconnectAttempt = 0;
     _reconnectTimer?.cancel();
@@ -146,7 +163,10 @@ class OpenRemoteMqttService {
     );
 
     try {
-      _config ??= await _OpenRemoteMqttConfig.load();
+      _config ??= await _OpenRemoteMqttConfig.load(
+        assetId: _assetId!,
+        clientIdSuffix: _clientIdSuffix,
+      );
       final config = _config!;
       final client = MqttServerClient(config.host, config.clientId)
         ..port = config.port
@@ -220,10 +240,16 @@ class OpenRemoteMqttService {
         manualAttempt: manualAttempt,
       );
     } on TimeoutException {
+      // Capture the observed MQTT status before error cleanup disconnects it.
+      final connectionStatus = _client?.connectionStatus;
       _handleConnectError(
         _connectionFailureMessage(
           'OpenRemote connection timed out.',
           config: _config,
+          detail: includeConnectionDiagnostics
+              ? 'MQTT state: ${connectionStatus?.state.name ?? 'unavailable'}; '
+                  'return code: ${connectionStatus?.returnCode?.name ?? 'unavailable'}.'
+              : null,
           hint: 'check network reachability, broker status and OR_PORT.',
         ),
         manualAttempt: manualAttempt,
@@ -445,7 +471,6 @@ class _OpenRemoteMqttConfig {
     required this.username,
     required this.password,
     required this.assetId,
-    required this.attribute,
   });
 
   final String host;
@@ -457,15 +482,14 @@ class _OpenRemoteMqttConfig {
   final String username;
   final String password;
   final String assetId;
-  final String attribute;
-
-  String get topic =>
-      topicForAttribute(attribute);
 
   String topicForAttribute(String attribute) =>
       '$realm/$clientId/writeattributevalue/$attribute/$assetId';
 
-  static Future<_OpenRemoteMqttConfig> load() async {
+  static Future<_OpenRemoteMqttConfig> load({
+    required String assetId,
+    String? clientIdSuffix,
+  }) async {
     // Local .env credentials are acceptable only for this internal prototype,
     // not for a publicly distributed app.
     try {
@@ -491,8 +515,6 @@ class _OpenRemoteMqttConfig {
     ]);
     final rawUsername = _required('OR_USERNAME');
     final password = _required('OR_PASSWORD');
-    final assetId = _required('OR_ASSET_ID');
-    final attribute = _required('OR_ATTRIBUTE');
 
     return _OpenRemoteMqttConfig(
       host: host,
@@ -500,11 +522,12 @@ class _OpenRemoteMqttConfig {
       useTls: useTls,
       tlsInsecure: tlsInsecure,
       realm: realm,
-      clientId: clientPrefix,
+      clientId: clientIdSuffix == null
+          ? clientPrefix
+          : '$clientPrefix-$clientIdSuffix',
       username: '$realm:$rawUsername',
       password: password,
       assetId: assetId,
-      attribute: attribute,
     );
   }
 

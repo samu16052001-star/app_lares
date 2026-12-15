@@ -1,16 +1,20 @@
 import 'dart:async';
 import 'dart:io';
-import 'dart:ui' show Rect;
 
 import 'package:app_lares/polar_h10/polar_h10_models.dart';
+import 'package:app_lares/services/acquisition_event_log.dart';
 import 'package:app_lares/wearable_agm_packet_parser.dart';
 import 'package:share_plus/share_plus.dart';
 
+import 'acquisition_csv_file.dart';
+
 class UnifiedAcquisitionCsvLogger {
+  UnifiedAcquisitionCsvLogger({this.eventLog});
+
   static final RegExp _counterPattern = RegExp(r'^\d+$');
   static const List<_CsvSensorField> _sensorFields = [
     _CsvSensorField(prefix: 'CO2', label: 'CO2', unit: 'ppm'),
-    _CsvSensorField(prefix: 'TEM1', label: 'Internal Temperature', unit: '°C'),
+    _CsvSensorField(prefix: 'TEM1', label: 'Internal Temperature', unit: 'Â°C'),
     _CsvSensorField(prefix: 'HUM1', label: 'Internal Humidity', unit: '%'),
     _CsvSensorField(prefix: 'VOC', label: 'VOC'),
     _CsvSensorField(prefix: 'NOX', label: 'NOX'),
@@ -23,7 +27,7 @@ class UnifiedAcquisitionCsvLogger {
     _CsvSensorField(prefix: 'PM1.0', label: 'PM1.0', unit: 'ug/m3'),
     _CsvSensorField(prefix: 'PM2.5', label: 'PM2.5', unit: 'ug/m3'),
     _CsvSensorField(prefix: 'PM10', label: 'PM10', unit: 'ug/m3'),
-    _CsvSensorField(prefix: 'TEM2', label: 'External Temperature', unit: '°C'),
+    _CsvSensorField(prefix: 'TEM2', label: 'External Temperature', unit: 'Â°C'),
     _CsvSensorField(prefix: 'HUM2', label: 'External Humidity', unit: '%'),
     _CsvSensorField(prefix: 'PRE', label: 'Atmospheric Pressure', unit: 'Pa'),
   ];
@@ -62,6 +66,8 @@ class UnifiedAcquisitionCsvLogger {
 
   File? _file;
   IOSink? _sink;
+  AcquisitionCsvFile? _output;
+  Future<void>? _startFuture;
   String? _fileName;
   bool _isStarted = false;
   bool _isStopped = false;
@@ -71,6 +77,10 @@ class UnifiedAcquisitionCsvLogger {
   final Map<String, _EnvironmentalV2ClusterState> _environmentalV2Clusters =
       {};
 
+  /// Companion log of the connection events (Acquisition_events_*.csv),
+  /// created, closed and exported together with the data file.
+  final AcquisitionEventLog? eventLog;
+
   String? get fileName => _fileName;
 
   File? get file => _file;
@@ -79,33 +89,88 @@ class UnifiedAcquisitionCsvLogger {
 
   bool get isStopped => _isStopped;
 
-  Future<void> start() async {
-    if (_isStarted) {
+  /// Opens the data file. [existingFilePath] (Android): acquisition recovered
+  /// after the app process was restarted, the rows go on in the same file.
+  /// Calls while a start is in progress or done share it; after [stop] a new
+  /// start creates a new file (initialization failed and started again from
+  /// the same scan page).
+  Future<void> start({
+    String? existingFilePath,
+    String? existingFileName,
+    DateTime? startedAt,
+    String? sessionId,
+  }) {
+    final pending = _startFuture;
+    if (pending != null) return pending;
+    final operation = _start(
+      existingFilePath: existingFilePath,
+      existingFileName: existingFileName,
+      startedAt: startedAt,
+      sessionId: sessionId,
+    );
+    _startFuture = operation;
+    return operation.catchError((Object error, StackTrace stackTrace) {
+      _startFuture = null;
+      Error.throwWithStackTrace(error, stackTrace);
+    });
+  }
+
+  Future<void> _start({
+    String? existingFilePath,
+    String? existingFileName,
+    DateTime? startedAt,
+    String? sessionId,
+  }) async {
+    // Before, start() did nothing the second time and the new attempt wrote
+    // no data.
+    if (_isStarted && !_isStopped) {
       return;
     }
+    final previousStop = _stopFuture;
+    if (previousStop != null) {
+      await previousStop;
+    }
 
-    final now = DateTime.now();
-    _fileName = 'Acquisition_data_${_formatFileTimestamp(now)}.csv';
-    final path =
-        '${Directory.systemTemp.path}${Platform.pathSeparator}$_fileName';
-    final file = File(path);
+    final now = Platform.isAndroid ? startedAt ?? DateTime.now() : DateTime.now();
+    _fileName = Platform.isAndroid && existingFilePath != null
+        ? existingFileName ?? File(existingFilePath).uri.pathSegments.last
+        : 'Acquisition_data_${_formatFileTimestamp(now)}.csv';
+    final output = await AcquisitionCsvFile.open(
+      fileName: _fileName!,
+      existingFilePath: Platform.isAndroid ? existingFilePath : null,
+      sessionId: sessionId,
+    );
 
-    await file.create(recursive: true);
-    final sink = file.openWrite(mode: FileMode.writeOnly);
-    sink.writeln('TIMESTAMP;DEVICE_NAME;DATA_RECEIVED;GPS_COORDINATES');
-    await sink.flush();
-
-    _file = file;
-    _sink = sink;
+    _output = output;
+    _file = output.file;
+    _sink = output.sink;
     _isStarted = true;
     _isStopped = false;
     _stopFuture = null;
     _environmentalClusters.clear();
     _environmentalV2Clusters.clear();
+
+    // Event log next to the data file. After a recovery it goes on in the
+    // same file (the events before the restart are kept).
+    final eventLog = this.eventLog;
+    if (eventLog != null) {
+      try {
+        await eventLog.open(
+          File(
+            '${output.file.parent.path}${Platform.pathSeparator}'
+            '${AcquisitionEventLog.fileNameFor(_fileName!)}',
+          ),
+          append: Platform.isAndroid && existingFilePath != null,
+        );
+      } catch (_) {
+        // The event log must never block the acquisition.
+      }
+    }
   }
 
   Future<void> appendEnvironmentalMessage({
     required DateTime receivedAt,
+    String? deviceId,
     required String deviceName,
     required String gpsCoordinates,
     required String value,
@@ -123,16 +188,20 @@ class UnifiedAcquisitionCsvLogger {
           _handleCounter(
             counter,
             receivedAt,
+            Platform.isAndroid ? deviceId ?? deviceName : deviceName,
             deviceName,
             gpsCoordinates,
             sink,
           );
-          await sink.flush();
+          await _output!.flush();
         }
         return;
       }
 
-      _handleDataMessage(deviceName, trimmedValue);
+      _handleDataMessage(
+        Platform.isAndroid ? deviceId ?? deviceName : deviceName,
+        trimmedValue,
+      );
     });
   }
 
@@ -173,7 +242,7 @@ class UnifiedAcquisitionCsvLogger {
       cluster.values[messageType] = value;
 
       if (closesCurrentRow) {
-        await sink.flush();
+        await _output!.flush();
       }
     });
   }
@@ -183,6 +252,7 @@ class UnifiedAcquisitionCsvLogger {
     required String deviceName,
     required String gpsCoordinates,
     required List<WearableAgmSample> samples,
+    List<DateTime>? phoneTimes,
   }) {
     return _enqueue(() async {
       final sink = _sink;
@@ -194,11 +264,11 @@ class UnifiedAcquisitionCsvLogger {
         [
           _escapeCsvField(_formatWearableTimestamp(receivedAt)),
           _escapeCsvField(deviceName),
-          _escapeCsvField(_formatWearableDataReceived(samples)),
+          _escapeCsvField(_formatWearableDataReceived(samples, phoneTimes)),
           _escapeCsvField(gpsCoordinates),
         ].join(';'),
       );
-      await sink.flush();
+      await _output!.flush();
     });
   }
 
@@ -222,7 +292,7 @@ class UnifiedAcquisitionCsvLogger {
           _escapeCsvField(gpsCoordinates),
         ].join(';'),
       );
-      await sink.flush();
+      await _output!.flush();
     });
   }
 
@@ -251,7 +321,7 @@ class UnifiedAcquisitionCsvLogger {
           ].join(';'),
         );
       }
-      await sink.flush();
+      await _output!.flush();
     });
   }
 
@@ -284,7 +354,7 @@ class UnifiedAcquisitionCsvLogger {
           ].join(';'),
         );
       }
-      await sink.flush();
+      await _output!.flush();
     });
   }
 
@@ -297,6 +367,8 @@ class UnifiedAcquisitionCsvLogger {
       return Future<void>.value();
     }
 
+    // The next start() opens a new file.
+    _startFuture = null;
     final stopFuture = _enqueue(() async {
       final sink = _sink;
       if (sink != null) {
@@ -313,15 +385,18 @@ class UnifiedAcquisitionCsvLogger {
       _sink = null;
 
       if (sink != null) {
-        await sink.flush();
-        await sink.close();
+        await _output!.close();
+        _output = null;
       }
+      try {
+        await eventLog?.close();
+      } catch (_) {}
     });
     _stopFuture = stopFuture;
     return stopFuture;
   }
 
-  Future<void> exportToDownloadsOrShare({Rect? sharePositionOrigin}) async {
+  Future<void> exportToDownloadsOrShare() async {
     await stop();
 
     final file = _file;
@@ -332,15 +407,31 @@ class UnifiedAcquisitionCsvLogger {
       );
     }
 
+    // The event log goes with the data.
+    final eventsFile = eventLog?.file;
+    final File? exportedEventsFile =
+        eventsFile != null && await eventsFile.exists() ? eventsFile : null;
+    final eventsFileName = AcquisitionEventLog.fileNameFor(fileName);
+
     if (Platform.isAndroid && await _copyToAndroidDownloads(file, fileName)) {
+      if (exportedEventsFile != null) {
+        await _copyToAndroidDownloads(exportedEventsFile, eventsFileName);
+      }
       return;
     }
 
     await SharePlus.instance.share(
       ShareParams(
-        files: [XFile(file.path, mimeType: 'text/csv', name: fileName)],
+        files: [
+          XFile(file.path, mimeType: 'text/csv', name: fileName),
+          if (exportedEventsFile != null)
+            XFile(
+              exportedEventsFile.path,
+              mimeType: 'text/csv',
+              name: eventsFileName,
+            ),
+        ],
         subject: fileName,
-        sharePositionOrigin: sharePositionOrigin,
       ),
     );
   }
@@ -375,12 +466,13 @@ class UnifiedAcquisitionCsvLogger {
   void _handleCounter(
     int counter,
     DateTime receivedAt,
+    String deviceId,
     String deviceName,
     String gpsCoordinates,
     IOSink sink,
   ) {
     final cluster = _environmentalClusters.putIfAbsent(
-      deviceName,
+      deviceId,
       _EnvironmentalClusterState.new,
     );
     _flushEnvironmentalClusterIfNeeded(cluster, sink);
@@ -475,19 +567,25 @@ class UnifiedAcquisitionCsvLogger {
     }).join(',');
   }
 
-  String _formatWearableDataReceived(List<WearableAgmSample> samples) {
-    return samples.map(_formatWearableSample).join(' - ');
-  }
-
-  String _formatWearableSample(WearableAgmSample sample) {
-    // t = sensor hardware timestamp (ms from sensor power-on), per sample.
-    return 't=${sample.timestampMs} ms, '
-        'acc=(${sample.accX.toStringAsFixed(3)}, '
-        '${sample.accY.toStringAsFixed(3)}, '
-        '${sample.accZ.toStringAsFixed(3)}) g, '
-        'gyr=(${sample.gyrX.toStringAsFixed(3)}, '
-        '${sample.gyrY.toStringAsFixed(3)}, '
-        '${sample.gyrZ.toStringAsFixed(3)}) dps';
+  /// Samples of one notification; with [phoneTimes] (time alignment) every
+  /// sample also gets tp = its phone time, in the format of the TIMESTAMP
+  /// column.
+  String _formatWearableDataReceived(
+    List<WearableAgmSample> samples,
+    List<DateTime>? phoneTimes,
+  ) {
+    final times =
+        phoneTimes != null && phoneTimes.length == samples.length
+            ? phoneTimes
+            : null;
+    return [
+      for (var index = 0; index < samples.length; index++)
+        formatWearableSampleForCsv(
+          samples[index],
+          phoneTime:
+              times == null ? null : _formatWearableTimestamp(times[index]),
+        ),
+    ].join(' - ');
   }
 
   String _polarDeviceName(String deviceName) {

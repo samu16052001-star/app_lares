@@ -7,36 +7,69 @@ import 'package:app_lares/environmental_v2_ble_service.dart';
 import 'package:app_lares/environmental_v2_configuration.dart';
 import 'package:app_lares/environmental_v2_configuration_page.dart';
 import 'package:app_lares/environmental_v2_message_parser.dart';
+import 'package:app_lares/imu_time_alignment.dart';
 import 'package:app_lares/polar_h10/polar_h10_configuration.dart';
 import 'package:app_lares/polar_h10/polar_h10_configuration_page.dart';
 import 'package:app_lares/polar_h10/polar_h10_event.dart';
 import 'package:app_lares/polar_h10/polar_h10_models.dart';
 import 'package:app_lares/polar_h10/polar_h10_platform_service.dart';
 import 'package:app_lares/services/acquisition_recovery_store.dart';
-import 'package:app_lares/services/acquisition_csv_logger.dart';
+import 'package:app_lares/services/acquisition_event_log.dart';
 import 'package:app_lares/services/android_acquisition_foreground_service.dart';
-import 'package:app_lares/services/device_alias_store.dart';
-import 'package:app_lares/services/disconnection_notifications.dart';
 import 'package:app_lares/services/gps_location_service.dart';
+import 'package:app_lares/services/environmental_open_remote.dart';
 import 'package:app_lares/services/mqtt_service.dart';
-import 'package:app_lares/services/pm10_parser.dart';
+import 'package:app_lares/services/respiratory_device_name_store.dart';
 import 'package:app_lares/services/unified_acquisition_csv_logger.dart';
-import 'package:app_lares/services/wearable_acquisition_csv_logger.dart';
+import 'package:app_lares/stopwatch/stopwatch_bar.dart';
+import 'package:app_lares/stopwatch/stopwatch_controller.dart';
 import 'package:app_lares/wearable_agm_packet_parser.dart';
+import 'package:app_lares/wearable_chart_sampler.dart';
 import 'package:app_lares/wearable_configuration_service.dart';
+import 'package:app_lares/wearable_mag_calibration.dart';
+import 'package:app_lares/wearable_reception_monitor.dart';
+import 'package:app_lares/wearable_sd_problems.dart';
+import 'package:app_lares/wearable_sds_packet_parser.dart';
 import 'package:app_lares/widgets/polar_h10_live_section.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart' show Position;
 import 'package:permission_handler/permission_handler.dart';
+import 'package:uuid/uuid.dart';
+
+part 'acquisition_runtime.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   FlutterBluePlus.setOperationQueueMode(OperationQueueMode.perDevice);
-  final recoverySnapshot = await AcquisitionRecoveryStore.load();
+  // Stopwatch of the bottom bar: state saved like on
+  // time.sesnext.uk, so it survives the app being closed.
+  await StopwatchController.instance.load();
+  AcquisitionRecoverySnapshot? recoverySnapshot;
+  try {
+    recoverySnapshot = await AcquisitionRecoveryStore.load();
+  } catch (error) {
+    if (!Platform.isAndroid) rethrow;
+    _ActiveAcquisitionRuntime.recoveryError = 'Could not read the saved acquisition: $error';
+    recoverySnapshot = const AcquisitionRecoverySnapshot(
+      isActive: true, acquisitionType: 'unknown', deviceNames: [],
+      deviceTypes: [], configurationSummaries: [], startedAtIso8601: null,
+      logicalRoute: 'recovery', status: 'recovery_error',
+    );
+  }
+  if (Platform.isAndroid) {
+    if (recoverySnapshot == null) await AndroidAcquisitionForegroundService.stop();
+    AndroidAcquisitionForegroundService.setActivityAttachedHandler(
+      _ActiveAcquisitionRuntime.handleResumed,
+    );
+    _ActiveAcquisitionRuntime._isForegroundVisible =
+        await AndroidAcquisitionForegroundService.isActivityAttached();
+    if (recoverySnapshot?.status != 'recovery_error') {
+      await _ActiveAcquisitionRuntime.restore(recoverySnapshot);
+    }
+  }
   runApp(LaresApp(recoverySnapshot: recoverySnapshot));
 }
 
@@ -53,6 +86,9 @@ class LaresApp extends StatefulWidget {
 }
 
 class _LaresAppState extends State<LaresApp> with WidgetsBindingObserver {
+  /// Bottom bar with the stopwatch button on every page.
+  final StopwatchNavigation _stopwatchNavigation = StopwatchNavigation();
+
   @override
   void initState() {
     super.initState();
@@ -95,9 +131,16 @@ class _LaresAppState extends State<LaresApp> with WidgetsBindingObserver {
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
         useMaterial3: true,
       ),
+      navigatorKey: _stopwatchNavigation.navigatorKey,
+      navigatorObservers: [_stopwatchNavigation.observer],
+      builder: (context, child) => StopwatchShell(
+        navigation: _stopwatchNavigation,
+        child: child ?? const SizedBox.shrink(),
+      ),
       home: widget.recoverySnapshot == null
-          ? const AccessCodePage()
-          : AcquisitionRecoveryPage(snapshot: widget.recoverySnapshot!),
+          ? (_ActiveAcquisitionRuntime.activePage ?? const AccessCodePage())
+          : (_ActiveAcquisitionRuntime.activePage ??
+              AcquisitionRecoveryPage(snapshot: widget.recoverySnapshot!)),
     );
   }
 }
@@ -106,6 +149,44 @@ class _ActiveAcquisitionRuntime {
   static bool _isActive = false;
   static bool _isForegroundVisible = true;
   static _MultiDeviceSessionManager? _multiDeviceManager;
+  static Object? activeOwner;
+  static Widget Function()? _pageBuilder;
+  static Future<void> Function()? _resume;
+  static Timer? _heartbeat;
+  static Future<void>? _restoration;
+  static String? recoveryError;
+
+  static Widget? get activePage => _pageBuilder?.call();
+
+  static void registerSingleOwner(
+    Object owner,
+    Widget Function() pageBuilder,
+    Future<void> Function() resume,
+  ) {
+    if (activeOwner != null && !identical(activeOwner, owner)) {
+      throw StateError('An acquisition already owns this runtime.');
+    }
+    activeOwner = owner;
+    _pageBuilder = pageBuilder;
+    _resume = resume;
+  }
+
+  static Future<void> restore(AcquisitionRecoverySnapshot? snapshot) async {
+    if (!Platform.isAndroid || snapshot == null || _isActive) return;
+    if (_restoration != null) return _restoration;
+    final operation = _restoreSavedAcquisition(snapshot);
+    _restoration = operation;
+    try {
+      await operation;
+    } catch (error) {
+      recoveryError = error.toString();
+      if (activeOwner == null) {
+        try { await AndroidAcquisitionForegroundService.stop(); } catch (_) {}
+      }
+    } finally {
+      _restoration = null;
+    }
+  }
 
   static bool get isForegroundVisible => _isForegroundVisible;
 
@@ -115,16 +196,27 @@ class _ActiveAcquisitionRuntime {
 
   static Future<void> markActive() async {
     _isActive = true;
-    // Ask for the notification permission here: it is the single point every
-    // acquisition flow goes through, and the alert must work in background.
-    unawaited(DisconnectionNotifications.initialize());
+    if (Platform.isAndroid) {
+      _heartbeat ??= Timer.periodic(const Duration(seconds: 5), (_) {
+        unawaited(AcquisitionRecoveryStore.heartbeat().catchError((_) {}));
+      });
+    }
   }
 
   static Future<void> markInactive() async {
     _isActive = false;
     _multiDeviceManager = null;
-    // Single exit point of every acquisition flow: drop pending alerts.
-    unawaited(DisconnectionNotifications.clearAll());
+    activeOwner = null;
+    _pageBuilder = null;
+    _resume = null;
+    _heartbeat?.cancel();
+    _heartbeat = null;
+  }
+
+  static void beginStopping() {
+    _isActive = false;
+    _heartbeat?.cancel();
+    _heartbeat = null;
   }
 
   static Future<void> handlePaused() async {
@@ -160,7 +252,7 @@ class _ActiveAcquisitionRuntime {
 
     await AcquisitionRecoveryStore.updateStatus(
       logicalRoute: 'detached',
-      status: 'interrupted',
+      status: Platform.isAndroid ? 'running_in_background' : 'interrupted',
     );
   }
 
@@ -176,12 +268,11 @@ class _ActiveAcquisitionRuntime {
     );
     await _ensureAndroidForegroundService();
     await _multiDeviceManager?.refreshAfterResume();
+    await _resume?.call();
   }
 
   static Future<void> _ensureAndroidForegroundService() async {
-    if (!Platform.isAndroid) {
-      return;
-    }
+    if (!_isActive) return;
     try {
       await AndroidAcquisitionForegroundService.start();
     } catch (_) {
@@ -190,9 +281,8 @@ class _ActiveAcquisitionRuntime {
   }
 }
 
-class AcquisitionRecoveryPage extends StatelessWidget {
-  const AcquisitionRecoveryPage({
-    super.key,
+class _LegacyAcquisitionRecoveryPage extends StatelessWidget {
+  const _LegacyAcquisitionRecoveryPage({
     required this.snapshot,
   });
 
@@ -582,6 +672,9 @@ class WearableDeviceConfiguration {
     required this.accG,
     required this.gyrDPS,
     required this.calibrationEnabled,
+    this.accEnabled = true,
+    this.gyrEnabled = true,
+    this.magCalibrationEnabled = false,
   });
 
   final int odr;
@@ -589,6 +682,25 @@ class WearableDeviceConfiguration {
   final int accG;
   final int gyrDPS;
   final bool calibrationEnabled;
+
+  /// Magnetometer calibration.
+  final bool magCalibrationEnabled;
+
+  final bool accEnabled;
+  final bool gyrEnabled;
+
+  /// accG sent in CONFIG: 0 = accelerometer off.
+  int get commandAccG => accEnabled ? accG : 0;
+
+  /// gyrDPS sent in CONFIG: 0 = gyroscope off.
+  int get commandGyrDPS => gyrEnabled ? gyrDPS : 0;
+
+  /// Sensors requested ([WearableSensorMask] bits).
+  int get sensorMask => WearableSensorMask.fromConfiguration(
+        mag: mag,
+        accG: commandAccG,
+        gyrDPS: commandGyrDPS,
+      );
 }
 
 String _summarizeEnvironmentalConfiguration(BleConfiguration configuration) {
@@ -612,10 +724,13 @@ String _summarizeWearableConfiguration(
   WearableDeviceConfiguration configuration,
 ) {
   return 'odr=${configuration.odr}; '
+      'acc=${configuration.accEnabled ? 'on' : 'off'}; '
+      'gyr=${configuration.gyrEnabled ? 'on' : 'off'}; '
       'mag=${configuration.mag}; '
       'accG=${configuration.accG}; '
       'gyrDPS=${configuration.gyrDPS}; '
-      'calibrationEnabled=${configuration.calibrationEnabled}';
+      'calibrationEnabled=${configuration.calibrationEnabled}; '
+      'magCalibrationEnabled=${configuration.magCalibrationEnabled}';
 }
 
 String _summarizePolarH10Configuration(
@@ -638,6 +753,41 @@ String _mergeStatusMessage(String? current, String message) {
   }
 
   return '$current\n$message';
+}
+
+Future<bool> _confirmStopAcquisition(BuildContext context) async {
+  final confirmed = await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (dialogContext) {
+      final colorScheme = Theme.of(dialogContext).colorScheme;
+      return PopScope<bool>(
+        canPop: false,
+        child: AlertDialog(
+          title: const Text('Stop acquisition?'),
+          content: const Text(
+            'Are you sure you want to stop the acquisition? '
+            'This action will end the current acquisition.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: colorScheme.error,
+                foregroundColor: colorScheme.onError,
+              ),
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Stop acquisition'),
+            ),
+          ],
+        ),
+      );
+    },
+  );
+  return confirmed == true;
 }
 
 enum _BleReconnectStatus {
@@ -663,76 +813,87 @@ class _BleDisconnectionAlertItem {
     required this.id,
     required this.deviceName,
     required this.status,
-    required this.onReconnect,
-    this.reconnectEnabled = true,
     this.failureMessage,
   });
 
   final String id;
   final String deviceName;
   final _BleReconnectStatus status;
-  final VoidCallback onReconnect;
-  final bool reconnectEnabled;
   final String? failureMessage;
-
-  bool get isReconnecting => status == _BleReconnectStatus.reconnecting;
-
-  bool get canReconnect => reconnectEnabled && !isReconnecting;
 }
 
-class _BleDisconnectionAlertDialog extends StatelessWidget {
-  const _BleDisconnectionAlertDialog({
+/// Disconnection alert of the multi-device acquisition page: a panel inside
+/// the page instead of a dialog over it, so the rest of the app stays usable
+/// while a device is disconnected.
+class _BleDisconnectionAlertPanel extends StatelessWidget {
+  const _BleDisconnectionAlertPanel({
     required this.items,
-    required this.onClose,
+    required this.onStopRetrying,
   });
 
   final List<_BleDisconnectionAlertItem> items;
-  final VoidCallback onClose;
+
+  /// Closes the alert and stops the automatic reconnection of [items].
+  final VoidCallback onStopRetrying;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final colorScheme = theme.colorScheme;
 
-    return AlertDialog(
-      titlePadding: const EdgeInsets.fromLTRB(24, 18, 8, 0),
-      title: Row(
-        children: [
-          Expanded(
-            child: Text(
-              'BLE device disconnected',
-              style: theme.textTheme.titleLarge,
-            ),
-          ),
-          IconButton(
-            tooltip: 'Close',
-            icon: const Icon(Icons.close),
-            onPressed: onClose,
-          ),
-        ],
-      ),
-      content: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 460),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'The app will automatically attempt to reconnect every 10 seconds. You can also move closer to the phone and tap Reconnect to retry immediately.',
-            ),
-            const SizedBox(height: 16),
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxHeight: 340),
-              child: ListView.separated(
-                shrinkWrap: true,
-                itemCount: items.length,
-                separatorBuilder: (_, _) => const Divider(height: 20),
-                itemBuilder: (context, index) {
-                  final item = items[index];
-                  return _BleDisconnectionAlertDeviceRow(item: item);
-                },
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: colorScheme.surface,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: colorScheme.error, width: 1.5),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      items.length == 1
+                          ? 'BLE device disconnected'
+                          : 'BLE devices disconnected',
+                      style: theme.textTheme.titleMedium,
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: onStopRetrying,
+                    child: const Text('Stop retrying'),
+                  ),
+                ],
               ),
-            ),
-          ],
+              Text(
+                'The app keeps trying to reconnect by itself.',
+                style: theme.textTheme.bodySmall,
+              ),
+              const SizedBox(height: 8),
+              ConstrainedBox(
+                // With many devices the rows scroll: the cards of the
+                // devices below must stay visible.
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(context).height * 0.25,
+                ),
+                child: SingleChildScrollView(
+                  child: Column(
+                    children: [
+                      for (var index = 0; index < items.length; index++) ...[
+                        if (index > 0) const Divider(height: 20),
+                        _BleDisconnectionAlertDeviceRow(item: items[index]),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -790,11 +951,6 @@ class _BleDisconnectionAlertDeviceRow extends StatelessWidget {
               ],
             ],
           ),
-        ),
-        const SizedBox(width: 12),
-        FilledButton(
-          onPressed: item.canReconnect ? item.onReconnect : null,
-          child: const Text('Reconnect'),
         ),
       ],
     );
@@ -884,9 +1040,7 @@ class _BleReconnectHelper {
           return;
         }
 
-        if (!allowNameFallback) {
-          continue;
-        }
+        if (!allowNameFallback) continue;
 
         if (requireUnambiguousEnvironmentalV2NameFallback) {
           if (_scanResultMatchesEnvironmentalV2Name(result, deviceName)) {
@@ -923,6 +1077,14 @@ class _BleReconnectHelper {
   static Future<bool> _requestBluetoothReconnectPermissions() async {
     if (!Platform.isAndroid) {
       return true;
+    }
+
+    // Background retry may use granted permissions but must never ask an
+    // Activity-dependent plugin to present a dialog without an Activity.
+    if (!await AndroidAcquisitionForegroundService.isActivityAttached()) {
+      final scanStatus = await Permission.bluetoothScan.status;
+      final connectStatus = await Permission.bluetoothConnect.status;
+      return scanStatus.isGranted && connectStatus.isGranted;
     }
 
     final statuses = await [
@@ -990,7 +1152,9 @@ class _BleAutoReconnectCoordinator {
     this.onStateChanged,
   });
 
-  static const Duration retryDelay = Duration(seconds: 10);
+  // Short pause between attempts (was 10 s): an IMU switched off and on
+  // during the acquisition is reconnected as soon as it advertises again.
+  static const Duration retryDelay = Duration(seconds: 2);
 
   final Future<void> Function() runAutomaticCycle;
   final bool Function() hasPendingWork;
@@ -1000,11 +1164,14 @@ class _BleAutoReconnectCoordinator {
   Timer? _retryTimer;
   bool _active = false;
   bool _operationInProgress = false;
+  Future<void>? _inFlight;
   int _generation = 0;
 
   bool get isActive => _active;
 
-  bool get isOperationInProgress => _operationInProgress;
+  Future<void> waitForIdle() async {
+    await _inFlight;
+  }
 
   void start() {
     if (_active || !_canRun) {
@@ -1014,28 +1181,6 @@ class _BleAutoReconnectCoordinator {
     _active = true;
     _generation += 1;
     unawaited(_startOperation(_generation, runAutomaticCycle));
-  }
-
-  Future<void> requestImmediate({
-    Future<void> Function()? operation,
-  }) {
-    if (!_canRun) {
-      return Future<void>.value();
-    }
-
-    if (!_active) {
-      _active = true;
-      _generation += 1;
-    }
-
-    _retryTimer?.cancel();
-    _retryTimer = null;
-    if (_operationInProgress) {
-      _notify();
-      return Future<void>.value();
-    }
-
-    return _startOperation(_generation, operation ?? runAutomaticCycle);
   }
 
   void cancel({bool notify = true}) {
@@ -1060,7 +1205,7 @@ class _BleAutoReconnectCoordinator {
 
     _operationInProgress = true;
     _notify();
-    return _completeOperation(generation, operation);
+    return _inFlight = _completeOperation(generation, operation);
   }
 
   Future<void> _completeOperation(
@@ -1077,6 +1222,16 @@ class _BleAutoReconnectCoordinator {
     }
 
     if (!_isCurrent(generation)) {
+      // Cancelled and started again while this operation was still running
+      // ("Stop retrying" and then "Retry"): the new run could not start
+      // then, so it starts now.
+      if (_active) {
+        if (_canRun) {
+          unawaited(_startOperation(_generation, runAutomaticCycle));
+        } else {
+          _finish(_generation);
+        }
+      }
       return;
     }
 
@@ -1126,49 +1281,6 @@ class _BleAutoReconnectCoordinator {
   }
 }
 
-/// Esegue [action] fuori dalla fase in cui l'albero dei widget e' bloccato.
-///
-/// I manager di acquisizione notificano i propri listener anche da dispose():
-/// lo smontaggio avviene dentro BuildOwner.finalizeTree, che tiene l'albero
-/// bloccato, e una setState() in quel momento solleva "widget tree was
-/// locked". In quel caso rimandiamo l'aggiornamento alla fine del frame
-/// corrente; se invece non siamo dentro un frame eseguiamo subito, perche'
-/// addPostFrameCallback da solo non ne programma uno e l'aggiornamento
-/// resterebbe sospeso.
-void _runOutsideBuildPhase(VoidCallback action) {
-  final phase = SchedulerBinding.instance.schedulerPhase;
-  if (phase == SchedulerPhase.idle ||
-      phase == SchedulerPhase.postFrameCallbacks) {
-    action();
-    return;
-  }
-
-  SchedulerBinding.instance.addPostFrameCallback((_) => action());
-}
-
-/// Rettangolo di origine per il pannello di condivisione.
-///
-/// Su iOS share_plus lo richiede obbligatoriamente e rifiuta un rettangolo
-/// nullo o di area zero; su iPad determina anche dove viene ancorato il
-/// popover. Su Android il valore viene ignorato. Se il render object non e'
-/// disponibile si ripiega su un punto al centro dello schermo, per non
-/// ritrovarsi di nuovo con un rettangolo non valido.
-Rect _shareOriginFor(BuildContext context) {
-  final renderObject = context.findRenderObject();
-  if (renderObject is RenderBox &&
-      renderObject.hasSize &&
-      !renderObject.size.isEmpty) {
-    return renderObject.localToGlobal(Offset.zero) & renderObject.size;
-  }
-
-  final screenSize = MediaQuery.sizeOf(context);
-  return Rect.fromCenter(
-    center: Offset(screenSize.width / 2, screenSize.height / 2),
-    width: 1,
-    height: 1,
-  );
-}
-
 String _normalizeDeviceNameForReconnect(String value) {
   return value.trim().toLowerCase();
 }
@@ -1178,11 +1290,16 @@ class _ConnectedDeviceSession {
     this.device,
     required this.deviceId,
     required this.deviceName,
-    required this.advertisedName,
     required this.type,
+    this.customName,
     this.polarAddress,
     this.polarRssi,
   });
+
+  factory _ConnectedDeviceSession.fromRecoveryDevice(Map<String, dynamic> value) =>
+      _decodeAcquisitionDevice(value);
+
+  Map<String, dynamic> toRecoveryDevice() => _encodeAcquisitionDevice(this);
 
   static const Duration wearableVisibleChartWindow = Duration(seconds: 2);
   static const Duration polarVisibleEcgWindow = Duration(seconds: 5);
@@ -1192,13 +1309,15 @@ class _ConnectedDeviceSession {
 
   BluetoothDevice? device;
   final String deviceId;
-
-  /// Name shown in the UI and written to the CSV: the user alias, if any.
-  String deviceName;
-
-  /// Name advertised by the device, used for reconnection by name.
-  final String advertisedName;
+  // Original BLE name: never replace this with a user-defined name.
+  final String deviceName;
   final KnownDeviceType type;
+  String? customName;
+
+  String get displayName => type == KnownDeviceType.respiratoryMonitor
+      ? customName ?? deviceName
+      : deviceName;
+
   String? polarDeviceId;
   String? polarAddress;
   int? polarRssi;
@@ -1209,6 +1328,7 @@ class _ConnectedDeviceSession {
   PolarH10Configuration? polarConfiguration;
   BleConfigurationService? environmentalService;
   EnvironmentalV2BleService? environmentalV2Service;
+  EnvironmentalV2OpenRemotePublisher? environmentalV2OpenRemotePublisher;
   WearableConfigurationBleService? wearableService;
   StreamSubscription<BluetoothConnectionState>? connectionSubscription;
   StreamSubscription<BleNotificationMessage>? environmentalMessagesSubscription;
@@ -1221,6 +1341,14 @@ class _ConnectedDeviceSession {
   bool isConnected = true;
   bool isInitializing = false;
   bool isInitialized = false;
+
+  /// 1 at the first initialization of this device; more when its link
+  /// dropped during it and only this device is initialized again.
+  int initializationAttempt = 1;
+  // A process restart needs configuration replay; ordinary radio reconnects
+  // continue using the existing notification-only reconnect path.
+  bool needsProcessRecovery = false;
+  bool interruptionPending = false;
   bool environmentalV2ConfigurationApplied = false;
   bool environmentalV2NotificationsRequested = false;
   bool environmentalV2NotificationsStarted = false;
@@ -1239,9 +1367,24 @@ class _ConnectedDeviceSession {
     for (final definition in _wearableMetricDefinitions)
       definition.metric: _WearableMetricSeries(),
   };
-  DateTime? latestWearableSampleReceivedAt;
+  // Live charts: samples drawn (about 26 per second) and right edge of the
+  // chart = time of the last drawn sample.
+  final WearableChartSampler wearableChartSampler = WearableChartSampler();
+  DateTime? wearableChartWindowEnd;
   int? latestBatteryPercent;
   int? latestFlushFailureRate;
+  WearableSdHealth? latestSdHealth;
+
+  /// Last time-alignment state written in the event log.
+  ImuTimeAlignmentState? loggedTimeAlignmentState;
+
+  /// SD problems of this acquisition (from the SDS packets), kept also
+  /// after the SD saves again: card, notification and completed page.
+  final SdProblemHistory sdProblems = SdProblemHistory();
+
+  /// When the app started listening to the Polar SDK for this acquisition:
+  /// samples received before belong to an earlier acquisition.
+  DateTime? polarListeningSince;
   PolarH10Status polarStatus = PolarH10Status.disconnected;
   PolarH10HrSample? latestPolarHrSample;
   int? latestPolarBatteryPercent;
@@ -1323,6 +1466,7 @@ class _ConnectedDeviceSession {
   }
 
   Future<void> cancelLiveSubscriptions() async {
+    environmentalV2OpenRemotePublisher?.reset();
     await environmentalMessagesSubscription?.cancel();
     environmentalMessagesSubscription = null;
     await environmentalV2MessagesSubscription?.cancel();
@@ -1353,31 +1497,46 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
       canContinue: _canContinueAutomaticBleReconnect,
       onStateChanged: notifyListeners,
     );
+    logEvent('SCAN_PAGE_OPENED');
   }
 
+  static Future<void> restore(AcquisitionRecoverySnapshot snapshot) =>
+      _restoreMultiDeviceAcquisition(snapshot);
+
   static const _openRemoteAttributeByEnvironmentalPrefix = <String, String>{
-    'PM10': 'PM10',
-    'CO2': 'CO2',
-    'CO': 'CO',
-    'PM2.5': 'PM25',
-    'TEM1': 'InternalTemperature',
-    'HUM1': 'InternalHumidity',
-    'VOC': 'VOC',
-    'NOX': 'NOX',
-    'VOCi': 'VOCindex',
-    'NOXi': 'NOXindex',
-    'NH3': 'NH3',
-    'NO2': 'NO2',
-    'PM1.0': 'PM1',
-    'TEM2': 'ExternalTemperature',
-    'HUM2': 'ExternalHumidity',
-    'PRE': 'Pressure',
+    'CO2': 'co2',
+    'CO': 'co',
+    'PM2.5': 'pm2_5',
+    'PM10': 'pm10',
+    'TEM1': 'internalTemperature',
+    'HUM1': 'internalHumidity',
+    'VOC': 'voc',
+    'NOX': 'nox',
+    'VOCi': 'vocIndex',
+    'NOXi': 'noxIndex',
+    'NH3': 'nh3',
+    'NO2': 'no2',
+    'PM1.0': 'pm1',
+    'TEM2': 'externalTemperature',
+    'HUM2': 'externalHumidity',
+    'PRE': 'pressure',
   };
 
   final List<_ConnectedDeviceSession> _sessions = [];
-  final UnifiedAcquisitionCsvLogger csvLogger = UnifiedAcquisitionCsvLogger();
+  /// Connection and acquisition events of every device, written to
+  /// Acquisition_events_*.csv next to the data file.
+  final AcquisitionEventLog eventLog = AcquisitionEventLog();
+  late final UnifiedAcquisitionCsvLogger csvLogger =
+      UnifiedAcquisitionCsvLogger(eventLog: eventLog);
+
+  /// Shown on the initialization page while a disconnected device is being
+  /// connected again (see reconnectSessionLink).
+  String? _initReconnectMessage;
   final GpsLocationService gpsLocationService = GpsLocationService();
-  final OpenRemoteMqttService mqttService = OpenRemoteMqttService();
+  final OpenRemoteMqttService mqttService = OpenRemoteMqttService(
+    includeConnectionDiagnostics: true,
+    useUniqueClientId: true,
+  );
   late final _BleAutoReconnectCoordinator _bleAutoReconnectCoordinator;
   final Set<String> _dismissedBleAutoReconnectAlertKeys = {};
 
@@ -1394,9 +1553,36 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
   bool _openRemoteLocationAuthorized = false;
   bool _foregroundServiceStarted = false;
   DateTime? _startedAt;
+  String _sessionId = const Uuid().v4();
+  bool _openRemoteConnectRequested = false;
+  Future<void>? _streamStartup;
   String? backgroundStatusMessage;
 
   List<_ConnectedDeviceSession> get sessions => List.unmodifiable(_sessions);
+
+  /// What the person must do with the device being configured (IMU
+  /// calibrations), shown on the initialization page; null otherwise.
+  String? get initializationInstruction {
+    final reconnectMessage = _initReconnectMessage;
+    if (reconnectMessage != null) {
+      return reconnectMessage;
+    }
+    for (final session in _sessions) {
+      if (!session.isInitializing) {
+        continue;
+      }
+      final instruction = session.wearableService?.calibrationInstruction;
+      if (instruction != null) {
+        // Initialization repeated after a lost link: said, so the person
+        // knows why the calibration is asked again.
+        final attempt = session.initializationAttempt > 1
+            ? ' (attempt ${session.initializationAttempt}/$_deviceInitAttempts)'
+            : '';
+        return '${session.displayName}$attempt: $instruction';
+      }
+    }
+    return null;
+  }
 
   List<_ConnectedDeviceSession> get disconnectedSessionsDuringAcquisition {
     return _sessions
@@ -1414,23 +1600,39 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
 
   bool get hasConnectedDevices => connectedCount > 0;
 
-  bool get allConnectedDevicesConfigured {
-    final connectedSessions = _sessions.where((session) => session.isConnected);
-    return connectedSessions.isNotEmpty &&
-        connectedSessions.every((session) => session.isConfigured);
+  /// Every device of the list configured. Devices left disconnected (for
+  /// example by a failed initialization) count too: the initialization
+  /// connects them again.
+  bool get allDevicesConfigured {
+    return _sessions.isNotEmpty &&
+        _sessions.every((session) => session.isConfigured);
   }
 
   bool get isStopping => _isStopping;
 
-  bool get isBleReconnectOperationInProgress =>
-      _bleAutoReconnectCoordinator.isOperationInProgress;
-
   bool get isAndroidBackgroundServiceActive => _foregroundServiceStarted;
 
   bool get canUseOpenRemote {
-    return _sessions.length == 1 &&
-        _sessions.first.type == KnownDeviceType.environmentalMonitor;
+    if (_sessions.isEmpty) return false;
+    final session = _sessions.first;
+    return EnvironmentalOpenRemote.isEligible(
+      sessionDeviceCount: _sessions.length,
+      bleDeviceName: session.deviceName,
+      isEnvironmentalV1: session.type == KnownDeviceType.environmentalMonitor,
+      isEnvironmentalV2:
+          session.type == KnownDeviceType.environmentalMonitorV2 &&
+          KnownDeviceClassifier.environmentalV2NameFrom([session.deviceName]) !=
+              null,
+    );
   }
+
+  String? get _openRemoteAssetId => canUseOpenRemote
+      ? EnvironmentalOpenRemote.assetIdByDeviceName[_sessions.first.deviceName]
+      : null;
+
+  bool get _usesPhoneGpsForOpenRemote =>
+      canUseOpenRemote &&
+      _sessions.first.type == KnownDeviceType.environmentalMonitor;
 
   List<String> get _recoveryConfigurationSummaries {
     return [
@@ -1465,6 +1667,145 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     ];
   }
 
+  /// The IMUs that had SD problems in this acquisition, for the completed
+  /// page.
+  List<_ImuSdProblems> get sdProblemsByImu {
+    return [
+      for (final session in _sessions)
+        if (session.sdProblems.isNotEmpty)
+          _ImuSdProblems(
+            deviceName: session.displayName,
+            history: session.sdProblems,
+          ),
+    ];
+  }
+
+  static const int _linkReconnectAttempts = 3;
+
+  /// Connects again a device whose link is down, keeping its configuration:
+  /// used by the initialization (device disconnected during it, or by a
+  /// failed attempt, after which the app disconnects every device) and by
+  /// the "Reconnect" button of the scan page. Up to [_linkReconnectAttempts]
+  /// attempts, 1.5 s apart; the last error is thrown if none works. The
+  /// Polar H10 is connected by the Polar SDK in its own initialization.
+  Future<void> reconnectSessionLink(_ConnectedDeviceSession session) async {
+    if (session.isPolarManaged) {
+      session.isConnected = true;
+      notifyListeners();
+      return;
+    }
+
+    logEvent(
+      'RECONNECT_STARTED',
+      session: session,
+      details: 'phase: $_eventPhase',
+    );
+    Object? lastError;
+    for (var attempt = 1; attempt <= _linkReconnectAttempts; attempt += 1) {
+      if (_initializationStarted) {
+        _initReconnectMessage = 'Reconnecting ${session.displayName} '
+            '($attempt/$_linkReconnectAttempts)...';
+      }
+      notifyListeners();
+      try {
+        final device = await _BleReconnectHelper.reconnect(
+          currentDevice: session.bleDevice,
+          deviceId: session.deviceId,
+          deviceName: session.deviceName,
+          requireUnambiguousEnvironmentalV2NameFallback:
+              session.type == KnownDeviceType.environmentalMonitorV2,
+        );
+        if (!identical(device, session.device) ||
+            session.connectionSubscription == null) {
+          await session.cancelConnectionSubscription();
+          session.device = device;
+          _attachConnectionListener(session);
+        }
+        session.isConnected = true;
+        logEvent(
+          'RECONNECTED',
+          session: session,
+          details: 'attempt $attempt, MTU ${device.mtuNow}',
+        );
+        return;
+      } catch (error) {
+        lastError = error;
+        logEvent(
+          'RECONNECT_FAILED',
+          session: session,
+          details: 'attempt $attempt/$_linkReconnectAttempts: $error',
+        );
+        if (attempt < _linkReconnectAttempts) {
+          await Future<void>.delayed(const Duration(milliseconds: 1500));
+        }
+      } finally {
+        _initReconnectMessage = null;
+        notifyListeners();
+      }
+    }
+    throw StateError(
+      '${session.displayName} is disconnected and could not be reconnected: '
+      '$lastError',
+    );
+  }
+
+  /// Adds a line to the event log (Acquisition_events_*.csv).
+  void logEvent(
+    String event, {
+    _ConnectedDeviceSession? session,
+    String? deviceName,
+    KnownDeviceType? deviceType,
+    String details = '',
+  }) {
+    eventLog.add(
+      event,
+      deviceName: session?.displayName ?? deviceName ?? '',
+      deviceType: (session?.type ?? deviceType)?.label ?? '',
+      details: details,
+    );
+  }
+
+  String get _eventPhase {
+    if (_isStopping) {
+      return 'stopping';
+    }
+    if (_acquisitionStarted) {
+      return 'acquisition';
+    }
+    if (_initializationStarted) {
+      return 'initialization';
+    }
+    return 'before initialization';
+  }
+
+  /// Link state seen by flutter_blue_plus (not the Polar H10, which is
+  /// connected by the Polar SDK: see POLAR_STATUS).
+  void _logLinkState(
+    _ConnectedDeviceSession session,
+    BluetoothConnectionState state,
+  ) {
+    if (state == BluetoothConnectionState.disconnected) {
+      final reason = session.bleDevice.disconnectReason;
+      final code = reason?.code;
+      final description = reason?.description;
+      final reasonText = code == null
+          ? ''
+          : ', reason $code${description == null ? '' : ' $description'}';
+      logEvent(
+        'LINK_DISCONNECTED',
+        session: session,
+        details: 'phase: $_eventPhase$reasonText',
+      );
+      return;
+    }
+
+    logEvent(
+      'LINK_${state.name.toUpperCase()}',
+      session: session,
+      details: 'phase: $_eventPhase, MTU ${session.bleDevice.mtuNow}',
+    );
+  }
+
   void addConnectedSession(_ConnectedDeviceSession session) {
     if (_sessions.any((existing) => existing.deviceId == session.deviceId)) {
       return;
@@ -1481,6 +1822,11 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
   }
 
   Future<void> disconnectAndRemove(_ConnectedDeviceSession session) async {
+    logEvent(
+      'DEVICE_REMOVED',
+      session: session,
+      details: 'Disconnected by the user',
+    );
     _invalidateOpenRemoteLocationAuthorization();
     await session.cancelConnectionSubscription();
     await session.cancelLiveSubscriptions();
@@ -1495,7 +1841,7 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     } catch (_) {}
     if (session.isPolarManaged) {
       try {
-        await PolarH10PlatformService.instance.stop();
+        await PolarH10PlatformService.forDevice(session.deviceId).stop();
       } catch (_) {}
     } else {
       try {
@@ -1518,6 +1864,7 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     _ConnectedDeviceSession session,
     EnvironmentalV2Configuration configuration,
   ) {
+    session.environmentalV2OpenRemotePublisher?.reset();
     session.environmentalV2Configuration = configuration;
     notifyListeners();
   }
@@ -1543,102 +1890,259 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
       return;
     }
 
-    _initializationStarted = true;
-    _invalidateOpenRemoteLocationAuthorization();
-    await csvLogger.start();
-    await gpsLocationService.start();
-    _openRemoteLocationSubscription ??= gpsLocationService.livePositions.listen(
-      _handleOpenRemoteLivePosition,
-    );
-    final gpsStatusMessage = gpsLocationService.statusMessage;
-    if (gpsStatusMessage != null) {
-      backgroundStatusMessage = _mergeStatusMessage(
-        backgroundStatusMessage,
-        gpsStatusMessage,
+    if (Platform.isAndroid) {
+      _ActiveAcquisitionRuntime.registerSingleOwner(
+        this,
+        () => _MultiDeviceAcquisitionInitializationPage(manager: this),
+        () async {},
       );
     }
 
-    if (canUseOpenRemote) {
-      _mqttStateSubscription = mqttService.states.listen((state) {
-        mqttState = state;
-        if (state.status == OpenRemoteMqttStatus.connected) {
-          _completePendingOpenRemoteLocationAuthorization();
-        } else if (state.status == OpenRemoteMqttStatus.failed ||
-            state.status == OpenRemoteMqttStatus.disconnected) {
-          _openRemoteLocationConnectionPending = false;
-        }
-        if (state.status == OpenRemoteMqttStatus.failed &&
-            state.message != null &&
-            _sessions.isNotEmpty) {
-          _appendEnvironmentalLog(_sessions.first, 'OpenRemote: ${state.message}');
-        }
-        notifyListeners();
-      });
-    }
-
+    _initializationStarted = true;
+    _ConnectedDeviceSession? currentSession;
     try {
-      for (final session in List<_ConnectedDeviceSession>.from(_sessions)) {
-        if (!session.isConnected) {
-          throw StateError('${session.deviceName} is disconnected.');
-        }
-        if (!session.isConfigured) {
-          throw StateError('${session.deviceName} is not configured.');
-        }
-
-        session
-          ..isInitializing = true
-          ..errorMessage = null;
-        notifyListeners();
-
-        switch (session.type) {
-          case KnownDeviceType.environmentalMonitor:
-            await _initializeEnvironmental(session);
-            break;
-          case KnownDeviceType.environmentalMonitorV2:
-            await _initializeEnvironmentalV2(session);
-            break;
-          case KnownDeviceType.respiratoryMonitor:
-            await _initializeWearable(session);
-            break;
-          case KnownDeviceType.polarH10:
-            await _initializePolarH10(session);
-            break;
-          case KnownDeviceType.unsupported:
-            throw StateError('${session.deviceName} is unsupported.');
-        }
-
+      _invalidateOpenRemoteLocationAuthorization();
+      logEvent(
+        'INITIALIZATION_STARTED',
+        details:
+            [for (final session in _sessions) session.displayName].join(', '),
+      );
+      // A new attempt starts from scratch (a failed one can leave devices
+      // initialized or marked as disconnected).
+      for (final session in _sessions) {
         session
           ..isInitializing = false
-          ..isInitialized = true;
-        notifyListeners();
+          ..isInitialized = false
+          ..disconnectedDuringAcquisition = false
+          ..reconnectStatus = _BleReconnectStatus.disconnected
+          ..reconnectFailureMessage = null
+          ..errorMessage = null
+          ..latestSdHealth = null;
+        session.sdProblems.clear();
+      }
+      if (Platform.isAndroid) _startedAt = DateTime.now();
+      await csvLogger.start(startedAt: _startedAt, sessionId: _sessionId);
+      await gpsLocationService.start();
+      _openRemoteLocationSubscription ??=
+          gpsLocationService.livePositions.listen(
+        _handleOpenRemoteLivePosition,
+      );
+      final gpsStatusMessage = gpsLocationService.statusMessage;
+      if (gpsStatusMessage != null) {
+        backgroundStatusMessage = _mergeStatusMessage(
+          backgroundStatusMessage,
+          gpsStatusMessage,
+        );
       }
 
+      if (canUseOpenRemote) {
+        _mqttStateSubscription = mqttService.states.listen(
+          _handleOpenRemoteMqttState,
+        );
+      }
+
+      for (final session in List<_ConnectedDeviceSession>.from(_sessions)) {
+        currentSession = session;
+        if (!session.isConfigured) {
+          throw StateError('${session.displayName} is not configured.');
+        }
+        await _initializeSession(session);
+      }
+      currentSession = null;
+
       _acquisitionStarted = true;
-      _startedAt = DateTime.now();
+      _startedAt ??= DateTime.now();
+      logEvent('ACQUISITION_STARTED', details: 'INIT_DONE sent to the IMUs');
+      // INIT_DONE to every IMU: from now on an IMU whose link
+      // loses data may disconnect by itself, and it is reconnected right
+      // away. A disconnected IMU gets it after its reconnection.
+      for (final session in _sessions) {
+        final service = session.wearableService;
+        if (service != null) {
+          unawaited(service.notifyInitializationDone());
+        }
+      }
       await _activateAndroidBackgroundSupport();
+      // Android: Polar and environmental V2 streams are started here, not by
+      // the acquisition page, so they do not depend on the page being open.
+      if (Platform.isAndroid) await _startRuntimeStreams();
+      // IMUs that disconnected while the other devices were being configured
+      // (_isRecordingWearableDuringInitialization) are reconnected now.
+      if (disconnectedSessionsDuringAcquisition.isNotEmpty) {
+        _bleAutoReconnectCoordinator.start();
+      }
       notifyListeners();
     } catch (error) {
+      logEvent(
+        'INITIALIZATION_FAILED',
+        session: currentSession,
+        details: error.toString(),
+      );
       await stopAll();
       _initializationStarted = false;
       rethrow;
     }
   }
 
+  static const int _deviceInitAttempts = 3;
+
+  /// Initializes one device. If its link drops during its own
+  /// initialization, the device is connected again and only its
+  /// initialization is repeated (up to [_deviceInitAttempts] attempts in
+  /// all): before, the whole initialization failed and every device had to
+  /// be configured and calibrated again. Not for the Polar H10, whose link
+  /// is managed by the Polar SDK.
+  Future<void> _initializeSession(_ConnectedDeviceSession session) async {
+    for (var attempt = 1; ; attempt += 1) {
+      // Disconnected during the initialization, or by a failed attempt
+      // (the app then stops and disconnects every device): connected
+      // again here instead of stopping the initialization.
+      if (!session.isConnected) {
+        await reconnectSessionLink(session);
+      }
+
+      session
+        ..isInitializing = true
+        ..initializationAttempt = attempt
+        ..errorMessage = null;
+      notifyListeners();
+      logEvent(
+        'DEVICE_INIT_STARTED',
+        session: session,
+        details: attempt == 1 ? '' : 'attempt $attempt/$_deviceInitAttempts',
+      );
+
+      try {
+        await _runDeviceInitialization(session);
+      } catch (error) {
+        if (!session.isPolarManaged && session.isConnected) {
+          // A command can fail a moment before the disconnection is
+          // reported.
+          await Future<void>.delayed(const Duration(milliseconds: 500));
+        }
+        final linkLost = !session.isPolarManaged &&
+            (!session.isConnected || session.bleDevice.isDisconnected);
+        if (!linkLost || attempt >= _deviceInitAttempts || _isStopping) {
+          rethrow;
+        }
+
+        logEvent(
+          'DEVICE_INIT_RETRY',
+          session: session,
+          details: 'link lost during its initialization '
+              '(attempt $attempt/$_deviceInitAttempts): $error',
+        );
+        await _discardSessionInitialization(session);
+        session.isConnected = false;
+        continue;
+      }
+
+      session
+        ..isInitializing = false
+        ..isInitialized = true;
+      logEvent('DEVICE_INIT_DONE', session: session);
+      notifyListeners();
+      return;
+    }
+  }
+
+  Future<void> _runDeviceInitialization(_ConnectedDeviceSession session) {
+    switch (session.type) {
+      case KnownDeviceType.environmentalMonitor:
+        return _initializeEnvironmental(session);
+      case KnownDeviceType.environmentalMonitorV2:
+        return _initializeEnvironmentalV2(session);
+      case KnownDeviceType.respiratoryMonitor:
+        return _initializeWearable(session);
+      case KnownDeviceType.polarH10:
+        return _initializePolarH10(session);
+      case KnownDeviceType.unsupported:
+        throw StateError('${session.displayName} is unsupported.');
+    }
+  }
+
+  /// Drops what an interrupted initialization left in a session (services
+  /// and their subscriptions) before the device is initialized again.
+  Future<void> _discardSessionInitialization(
+    _ConnectedDeviceSession session,
+  ) async {
+    await session.cancelLiveSubscriptions();
+    try {
+      await session.environmentalService?.dispose();
+    } catch (_) {}
+    try {
+      await session.environmentalV2Service?.dispose();
+    } catch (_) {}
+    try {
+      await session.wearableService?.dispose();
+    } catch (_) {}
+    session
+      ..environmentalService = null
+      ..environmentalV2Service = null
+      ..wearableService = null
+      ..isInitializing = false
+      ..latestSdHealth = null;
+    session.sdProblems.clear();
+    notifyListeners();
+  }
+
   Future<void> connectOpenRemote() async {
-    if (!canUseOpenRemote ||
+    if (_disposed ||
+        _isStopping ||
+        !canUseOpenRemote ||
         mqttState.status == OpenRemoteMqttStatus.connecting ||
         mqttState.status == OpenRemoteMqttStatus.connected) {
       return;
     }
 
+    final assetId = _openRemoteAssetId;
+    if (assetId == null) {
+      mqttState = OpenRemoteMqttState(
+        status: OpenRemoteMqttStatus.failed,
+        message: EnvironmentalOpenRemote.missingAssetMessage(
+          _sessions.first.deviceName,
+        ),
+      );
+      notifyListeners();
+      return;
+    }
+
     _openRemoteLocationConnectionPending =
-        !_disposed && _acquisitionStarted && !_isStopping;
-    await mqttService.connect();
+        _usesPhoneGpsForOpenRemote && _acquisitionStarted;
+    if (Platform.isAndroid) {
+      _openRemoteConnectRequested = true;
+      await AcquisitionRecoveryStore.mergeRuntimeState({
+        'openRemoteConnectRequested': true,
+        'openRemoteAssetId': assetId,
+      });
+    }
+    await mqttService.connect(assetId: assetId);
     if (mqttService.isConnected) {
       _completePendingOpenRemoteLocationAuthorization();
     } else {
       _openRemoteLocationConnectionPending = false;
     }
+  }
+
+  void _handleOpenRemoteMqttState(OpenRemoteMqttState state) {
+    if (mqttState.status != state.status) {
+      for (final session in _sessions) {
+        session.environmentalV2OpenRemotePublisher?.reset();
+      }
+    }
+    mqttState = state;
+    if (state.isConnected) {
+      _completePendingOpenRemoteLocationAuthorization();
+    } else if (state.status == OpenRemoteMqttStatus.failed ||
+        state.status == OpenRemoteMqttStatus.disconnected) {
+      _openRemoteLocationConnectionPending = false;
+    }
+    if (state.status == OpenRemoteMqttStatus.failed &&
+        state.message != null &&
+        _sessions.isNotEmpty) {
+      _appendEnvironmentalLog(_sessions.first, 'OpenRemote: ${state.message}');
+    }
+    notifyListeners();
   }
 
   void _completePendingOpenRemoteLocationAuthorization() {
@@ -1650,12 +2154,17 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     if (_disposed ||
         !_acquisitionStarted ||
         _isStopping ||
-        !canUseOpenRemote ||
+        !_usesPhoneGpsForOpenRemote ||
         !mqttService.isConnected) {
       return;
     }
 
     _openRemoteLocationAuthorized = true;
+    if (Platform.isAndroid) {
+      unawaited(AcquisitionRecoveryStore.mergeRuntimeState({
+        'openRemoteLocationAuthorized': true,
+      }));
+    }
   }
 
   void _invalidateOpenRemoteLocationAuthorization() {
@@ -1692,29 +2201,41 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
       } catch (_) {}
     }
 
-    await _activateAndroidBackgroundSupport();
+    if (Platform.isAndroid) {
+      try {
+        await AndroidAcquisitionForegroundService.start();
+        _foregroundServiceStarted = true;
+        await gpsLocationService.resumeAfterAndroidActivityAttached();
+      } catch (error) {
+        backgroundStatusMessage = _mergeStatusMessage(
+          backgroundStatusMessage, 'Android background acquisition: $error',
+        );
+      }
+    }
     notifyListeners();
   }
 
-  Future<void> reconnectDisconnectedSession(
-    _ConnectedDeviceSession session,
-  ) async {
-    if (!_canAttemptBleReconnect(session)) {
-      return;
-    }
-
-    await _bleAutoReconnectCoordinator.requestImmediate(
-      operation: () => _reconnectDisconnectedSessionOnce(session),
-    );
-  }
-
+  /// "Stop retrying" of the disconnection alert: these devices are no
+  /// longer reconnected automatically, until [resumeAutomaticBleReconnect]
+  /// or their next disconnection.
   void dismissAutomaticBleReconnectForSessions(
     Iterable<_ConnectedDeviceSession> sessions,
   ) {
     for (final session in sessions) {
       _dismissedBleAutoReconnectAlertKeys.add(_bleAutoReconnectAlertKey(session));
+      logEvent('AUTO_RECONNECT_STOPPED', session: session);
     }
     _bleAutoReconnectCoordinator.cancel();
+  }
+
+  /// "Retry" of a device whose automatic reconnection was stopped.
+  void resumeAutomaticBleReconnect(_ConnectedDeviceSession session) {
+    _dismissedBleAutoReconnectAlertKeys.remove(
+      _bleAutoReconnectAlertKey(session),
+    );
+    logEvent('AUTO_RECONNECT_RESUMED', session: session);
+    _bleAutoReconnectCoordinator.start();
+    notifyListeners();
   }
 
   void cancelAutomaticBleReconnect() {
@@ -1743,10 +2264,12 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
       return;
     }
 
+    session.environmentalV2OpenRemotePublisher?.reset();
     session
       ..reconnectStatus = _BleReconnectStatus.reconnecting
       ..reconnectFailureMessage = null;
     notifyListeners();
+    logEvent('RECONNECT_STARTED', session: session);
 
     if (session.isPolarManaged) {
       try {
@@ -1757,24 +2280,32 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
         }
         session
           ..isConnected = true
+          ..isInitialized = true
+          ..needsProcessRecovery = false
           ..disconnectedDuringAcquisition = false
           ..reconnectStatus = _BleReconnectStatus.reconnected
           ..reconnectFailureMessage = null;
+        logEvent('RECONNECTED', session: session);
         if (disconnectedSessionsDuringAcquisition.isEmpty) {
           unawaited(AndroidAcquisitionForegroundService.clearBleDisconnectionAlert());
         }
         notifyListeners();
-      } catch (_) {
+      } catch (error) {
         if (!_canContinueAutomaticBleReconnect() ||
             !_sessions.contains(session)) {
           return;
         }
+        logEvent(
+          'RECONNECT_FAILED',
+          session: session,
+          details: error.toString(),
+        );
         session
           ..isConnected = false
           ..disconnectedDuringAcquisition = true
           ..reconnectStatus = _BleReconnectStatus.failed
           ..reconnectFailureMessage =
-              'Could not reconnect to ${session.deviceName}. Make sure the strap is worn and another app is not connected.';
+              'Could not reconnect to ${session.displayName}. Make sure the strap is worn and another app is not connected.';
         notifyListeners();
       }
       return;
@@ -1784,12 +2315,13 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
       final reconnectedDevice = await _BleReconnectHelper.reconnect(
         currentDevice: session.bleDevice,
         deviceId: session.deviceId,
-        deviceName: session.advertisedName,
+        deviceName: session.deviceName,
+        allowNameFallback: !Platform.isAndroid || !_sessions.any((other) =>
+            other.deviceId != session.deviceId &&
+            _normalizeDeviceNameForReconnect(other.deviceName) ==
+                _normalizeDeviceNameForReconnect(session.deviceName)),
         requireUnambiguousEnvironmentalV2NameFallback:
             session.type == KnownDeviceType.environmentalMonitorV2,
-        // IMU units have a static BLE address: a name match could pick
-        // another unit flashed with the same name and mix the data.
-        allowNameFallback: session.type != KnownDeviceType.respiratoryMonitor,
       );
       if (!_canContinueAutomaticBleReconnect() ||
           !_sessions.contains(session)) {
@@ -1805,43 +2337,47 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
         session.device = reconnectedDevice;
       }
 
-      switch (session.type) {
-        case KnownDeviceType.environmentalMonitor:
-          final service = session.environmentalService;
-          if (service == null) {
-            throw StateError('Environmental BLE service is not available.');
-          }
-          await service.resumeNotificationsAfterReconnect(
-            reconnectedDevice: reconnectedDevice,
-          );
-          break;
-        case KnownDeviceType.environmentalMonitorV2:
-          final service = session.environmentalV2Service;
-          if (service == null) {
-            throw StateError(
-              'Environmental Monitor V2 BLE service is not available.',
-            );
-          }
-          if (session.environmentalV2NotificationsRequested) {
+      if (session.needsProcessRecovery) {
+        await _initializeRecoveredDevice(session);
+      } else {
+        switch (session.type) {
+          case KnownDeviceType.environmentalMonitor:
+            final service = session.environmentalService;
+            if (service == null) {
+              throw StateError('Environmental BLE service is not available.');
+            }
             await service.resumeNotificationsAfterReconnect(
               reconnectedDevice: reconnectedDevice,
             );
-            session.environmentalV2NotificationsStarted = true;
-          }
-          break;
-        case KnownDeviceType.respiratoryMonitor:
-          final service = session.wearableService;
-          if (service == null) {
-            throw StateError('Wearable BLE service is not available.');
-          }
-          await service.resumeNotificationsAfterReconnect(
-            reconnectedDevice: reconnectedDevice,
-          );
-          break;
-        case KnownDeviceType.polarH10:
-          throw StateError('${session.deviceName} is managed by the Polar SDK.');
-        case KnownDeviceType.unsupported:
-          throw StateError('${session.deviceName} is unsupported.');
+            break;
+          case KnownDeviceType.environmentalMonitorV2:
+            final service = session.environmentalV2Service;
+            if (service == null) {
+              throw StateError(
+                'Environmental Monitor V2 BLE service is not available.',
+              );
+            }
+            if (session.environmentalV2NotificationsRequested) {
+              await service.resumeNotificationsAfterReconnect(
+                reconnectedDevice: reconnectedDevice,
+              );
+              session.environmentalV2NotificationsStarted = true;
+            }
+            break;
+          case KnownDeviceType.respiratoryMonitor:
+            final service = session.wearableService;
+            if (service == null) {
+              throw StateError('Wearable BLE service is not available.');
+            }
+            await service.resumeNotificationsAfterReconnect(
+              reconnectedDevice: reconnectedDevice,
+            );
+            break;
+          case KnownDeviceType.polarH10:
+            throw StateError('${session.displayName} is managed by the Polar SDK.');
+          case KnownDeviceType.unsupported:
+            throw StateError('${session.displayName} is unsupported.');
+        }
       }
       if (!_canContinueAutomaticBleReconnect() ||
           !_sessions.contains(session)) {
@@ -1853,11 +2389,21 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
         ..disconnectedDuringAcquisition = false
         ..reconnectStatus = _BleReconnectStatus.reconnected
         ..reconnectFailureMessage = null;
+      logEvent(
+        'RECONNECTED',
+        session: session,
+        details: 'MTU ${reconnectedDevice.mtuNow}',
+      );
       if (disconnectedSessionsDuringAcquisition.isEmpty) {
         unawaited(AndroidAcquisitionForegroundService.clearBleDisconnectionAlert());
       }
       notifyListeners();
-    } catch (_) {
+    } catch (error) {
+      logEvent(
+        'RECONNECT_FAILED',
+        session: session,
+        details: error.toString(),
+      );
       if (session.type == KnownDeviceType.environmentalMonitorV2) {
         session.environmentalV2NotificationsStarted = false;
       }
@@ -1873,7 +2419,7 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
         ..disconnectedDuringAcquisition = true
         ..reconnectStatus = _BleReconnectStatus.failed
         ..reconnectFailureMessage =
-            'Could not reconnect to ${session.deviceName}. Move closer and try again.';
+            'Could not reconnect to ${session.displayName}. Move closer and try again.';
       notifyListeners();
     }
   }
@@ -1937,14 +2483,49 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     }
 
     _bleAutoReconnectCoordinator.cancel();
+    logEvent('STOP_REQUESTED', details: 'phase: $_eventPhase');
     _isStopping = true;
+    final stoppedAt = DateTime.now();
+    for (final session in _sessions) {
+      session.sdProblems.closeAtStop(stoppedAt);
+    }
+    // Saved session marked as stopping first: if Android kills the app during
+    // the stop, the acquisition is not recovered at the next launch.
+    if (Platform.isAndroid) {
+      try {
+        await AcquisitionRecoveryStore.markStopping();
+      } catch (_) {}
+    }
+    _ActiveAcquisitionRuntime.beginStopping();
     _invalidateOpenRemoteLocationAuthorization();
     notifyListeners();
 
     await _openRemoteLocationSubscription?.cancel();
     _openRemoteLocationSubscription = null;
+    // Let in-flight configuration/reconnect work observe _isStopping before
+    // releasing resources, so it cannot create a stream after Stop completes.
+    if (Platform.isAndroid) {
+      await _bleAutoReconnectCoordinator.waitForIdle();
+      await _streamStartup;
+    }
 
     final sessionsToStop = List<_ConnectedDeviceSession>.from(_sessions);
+
+    // 1. STOP to all the IMUs at the same time, while their data subscriptions
+    //    are still active. stopAcquisition() keeps listening until the IMU
+    //    sends its END packet (or a short timeout), so the last samples reach
+    //    the CSV. Before, the app stopped listening to every device first and
+    //    then stopped the IMUs one by one: the last 10/20/32 samples of
+    //    IMU1/IMU2/IMU3 (S13) were only on the SD.
+    await Future.wait(
+      sessionsToStop
+          .where(
+            (session) => session.type == KnownDeviceType.respiratoryMonitor,
+          )
+          .map(_stopWearableSession),
+    );
+
+    // 2. Only now stop listening to every device.
     for (final session in sessionsToStop) {
       await session.cancelLiveSubscriptions();
     }
@@ -1968,20 +2549,12 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
           } catch (_) {}
           break;
         case KnownDeviceType.respiratoryMonitor:
-          final service = session.wearableService;
-          if (service != null && !service.isStopped) {
-            try {
-              await service.stopAcquisition();
-            } catch (_) {
-              try {
-                await service.dispose();
-              } catch (_) {}
-            }
-          }
+          // Already stopped in step 1 (no-op if it is stopped).
+          await _stopWearableSession(session);
           break;
         case KnownDeviceType.polarH10:
           try {
-            await PolarH10PlatformService.instance.stop();
+            await PolarH10PlatformService.forDevice(session.deviceId).stop();
           } catch (_) {}
           break;
         case KnownDeviceType.unsupported:
@@ -1999,15 +2572,40 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
       await mqttService.dispose();
     } catch (_) {}
     await gpsLocationService.stop();
+    logEvent('STOPPED');
     await csvLogger.stop();
     await AndroidAcquisitionForegroundService.clearBleDisconnectionAlert();
-    await AndroidAcquisitionForegroundService.stop();
-    await AcquisitionRecoveryStore.clear();
+    try {
+      await AcquisitionRecoveryStore.clear();
+    } catch (_) {}
     await _ActiveAcquisitionRuntime.markInactive();
+    await AndroidAcquisitionForegroundService.stop();
     _foregroundServiceStarted = false;
     _acquisitionStarted = false;
+    // A new initialization (Retry) starts the Polar and environmental V2
+    // streams again.
+    _streamStartup = null;
     _isStopping = false;
     notifyListeners();
+  }
+
+  /// Sends STOP to one IMU and waits for its last samples (see stopAll).
+  /// Never throws, so one IMU cannot block the others.
+  Future<void> _stopWearableSession(_ConnectedDeviceSession session) async {
+    final service = session.wearableService;
+    if (service == null || service.isStopped) {
+      return;
+    }
+
+    try {
+      await service.stopAcquisition();
+      logEvent('IMU_STOPPED', session: session);
+    } catch (error) {
+      logEvent('IMU_STOP_FAILED', session: session, details: error.toString());
+      try {
+        await service.dispose();
+      } catch (_) {}
+    }
   }
 
   Future<void> disposeSessions() async {
@@ -2016,7 +2614,7 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     }
 
     if (_acquisitionStarted) {
-      _bleAutoReconnectCoordinator.cancel();
+      if (!Platform.isAndroid) _bleAutoReconnectCoordinator.cancel();
       return;
     }
 
@@ -2039,7 +2637,7 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
       } catch (_) {}
       if (session.isPolarManaged) {
         try {
-          await PolarH10PlatformService.instance.stop();
+          await PolarH10PlatformService.forDevice(session.deviceId).stop();
         } catch (_) {}
       } else {
         try {
@@ -2056,31 +2654,44 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
   }
 
   Future<void> _activateAndroidBackgroundSupport() async {
-    if (!_acquisitionStarted) {
+    if (!_acquisitionStarted || !Platform.isAndroid) {
       return;
     }
 
-    if (Platform.isAndroid) {
-      await _requestAndroidNotificationPermission();
-      try {
-        await AndroidAcquisitionForegroundService.start();
-        _foregroundServiceStarted = true;
-      } catch (error) {
-        backgroundStatusMessage = _mergeStatusMessage(
-          backgroundStatusMessage,
-          'Android background acquisition may be unreliable: $error',
-        );
-      }
+    _ActiveAcquisitionRuntime.registerSingleOwner(
+      this, () => _MultiDeviceAcquisitionPage(manager: this), () async {},
+    );
+    _ActiveAcquisitionRuntime.registerMultiDeviceManager(this);
+    await _persistSession();
+    await _requestAndroidNotificationPermission();
+    try {
+      await AndroidAcquisitionForegroundService.start();
+      _foregroundServiceStarted = true;
+    } catch (error) {
+      backgroundStatusMessage = _mergeStatusMessage(
+        backgroundStatusMessage,
+        'Android background acquisition may be unreliable: $error',
+      );
     }
 
-    // Runtime state and recovery store are platform-independent: on iOS the
-    // app stays alive in background through UIBackgroundModes bluetooth-central.
     await _ActiveAcquisitionRuntime.markActive();
+  }
+
+  Future<void> _persistSession() async {
     await AcquisitionRecoveryStore.saveActive(
+      sessionId: _sessionId,
+      workflow: 'multi-device',
+      devices: [for (final session in _sessions) session.toRecoveryDevice()],
+      runtimeState: {
+        'gpsRequested': true,
+        'openRemoteConnectRequested': _openRemoteConnectRequested,
+        'openRemoteAssetId': _openRemoteAssetId,
+        'openRemoteLocationAuthorized': _openRemoteLocationAuthorized,
+      },
       acquisitionType: _sessions.length == 1
           ? _sessions.first.type.name
           : 'multi-device',
-      deviceNames: [for (final session in _sessions) session.deviceName],
+      deviceNames: [for (final session in _sessions) session.displayName],
       deviceTypes: [for (final session in _sessions) session.type.name],
       configurationSummaries: _recoveryConfigurationSummaries,
       startedAt: _startedAt ?? DateTime.now(),
@@ -2096,6 +2707,8 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
       return;
     }
 
+    if (!await AndroidAcquisitionForegroundService.isActivityAttached()) return;
+
     final status = await Permission.notification.request();
     if (!status.isGranted) {
       backgroundStatusMessage = _mergeStatusMessage(
@@ -2110,8 +2723,16 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
       return;
     }
 
+    // The first value is the current state (already logged as CONNECTED or
+    // RECONNECTED): only the changes go to the event log.
+    BluetoothConnectionState? lastLinkState;
     session.connectionSubscription = session.bleDevice.connectionState.listen(
       (state) {
+        final previousLinkState = lastLinkState;
+        lastLinkState = state;
+        if (previousLinkState != null && previousLinkState != state) {
+          _logLinkState(session, state);
+        }
         final isConnected = state != BluetoothConnectionState.disconnected;
         if (isConnected &&
             _acquisitionStarted &&
@@ -2123,6 +2744,7 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
         }
 
         session.isConnected = isConnected;
+        session.environmentalV2OpenRemotePublisher?.reset();
         if (!isConnected) {
           if (session.type == KnownDeviceType.environmentalMonitorV2) {
             session.environmentalV2NotificationsStarted = false;
@@ -2132,7 +2754,8 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
             return;
           }
 
-          if (_acquisitionStarted) {
+          if (_acquisitionStarted ||
+              _isRecordingWearableDuringInitialization(session)) {
             _markSessionDisconnectedDuringAcquisition(session);
           } else if (session.type ==
                   KnownDeviceType.environmentalMonitorV2 &&
@@ -2141,6 +2764,14 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
             // Keep a configured V2 session until the live page can use the
             // normal acquisition reconnect flow. Notifications are not
             // started here.
+          } else if (_initializationStarted) {
+            // Kept in the list (before, it was removed and the
+            // initialization stopped): a device not initialized yet is
+            // connected again at its turn, one already initialized right
+            // after the initialization, with the IMUs.
+            if (session.isInitialized) {
+              _markSessionDisconnectedDuringAcquisition(session);
+            }
           } else {
             unawaited(session.cancelConnectionSubscription());
             _sessions.removeWhere(
@@ -2154,11 +2785,37 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     );
   }
 
+  /// An IMU already configured and started while the app is still
+  /// configuring the other devices. If it disconnects, it is kept and
+  /// reconnected as soon as the acquisition starts (before, it was removed
+  /// from the acquisition).
+  bool _isRecordingWearableDuringInitialization(
+    _ConnectedDeviceSession session,
+  ) {
+    return _initializationStarted &&
+        session.type == KnownDeviceType.respiratoryMonitor &&
+        session.isInitialized;
+  }
+
   void _markSessionDisconnectedDuringAcquisition(
     _ConnectedDeviceSession session,
   ) {
     if (_isStopping) {
       return;
+    }
+
+    session.environmentalV2OpenRemotePublisher?.reset();
+    if (Platform.isAndroid && !session.interruptionPending) {
+      session.interruptionPending = true;
+      backgroundStatusMessage = _mergeStatusMessage(
+        backgroundStatusMessage,
+        'A Bluetooth interruption may have caused missing samples. Details are saved with the CSV.',
+      );
+      unawaited(AcquisitionRecoveryStore.recordInterruption(
+        deviceId: session.deviceId,
+        startedAt: DateTime.now(),
+        reason: 'ble_disconnected',
+      ));
     }
 
     session
@@ -2171,14 +2828,8 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     }
 
     unawaited(
-      DisconnectionNotifications.showDisconnected(
-        session.deviceName,
-        appInForeground: _ActiveAcquisitionRuntime.isForegroundVisible,
-      ),
-    );
-    unawaited(
       AndroidAcquisitionForegroundService.showBleDisconnectionAlert(
-        session.deviceName,
+        session.displayName,
       ),
     );
     _bleAutoReconnectCoordinator.start();
@@ -2219,9 +2870,65 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
 
   Future<void> _initializeWearable(_ConnectedDeviceSession session) async {
     final configuration = session.wearableConfiguration!;
+    final service = _createWearableService(session);
+
+    await service.initialize();
+    if (!service.isReadyToContinue) {
+      throw StateError('${session.displayName} BLE setup is not complete.');
+    }
+
+    await service.startConfigurationSequence(
+      odr: configuration.odr,
+      mag: configuration.mag,
+      accG: configuration.commandAccG,
+      gyrDPS: configuration.commandGyrDPS,
+      calibrationEnabled: configuration.calibrationEnabled,
+      magCalibrationEnabled: configuration.magCalibrationEnabled,
+      // INIT_BUSY before START: the IMU does not disconnect by
+      // itself while the other devices are being configured.
+      holdSafetyNetUntilInitDone: true,
+    );
+
+    final state = await _waitForWearableStart(session, service);
+    if (state == null) {
+      throw StateError(
+        '${session.displayName} lost its BLE link during its initialization.',
+      );
+    }
+    if (state != WearableBleSequenceState.streaming) {
+      throw StateError('${session.displayName} did not enter streaming mode.');
+    }
+  }
+
+  /// Acquisition recovered after Android restarted the app process (see
+  /// acquisition_runtime.dart): a new service for an IMU that is probably
+  /// still recording. No CONFIG and no calibration if it is recording (same
+  /// SD file); if it was switched off and on, the same CONFIG and a new
+  /// START without calibration, like after any reconnection.
+  Future<void> _recoverWearable(_ConnectedDeviceSession session) async {
+    final configuration = session.wearableConfiguration!;
+    final service = _createWearableService(session);
+    logEvent('IMU_PROCESS_RECOVERY', session: session);
+    await service.recoverAfterProcessRestart(
+      odr: configuration.odr,
+      mag: configuration.mag,
+      accG: configuration.commandAccG,
+      gyrDPS: configuration.commandGyrDPS,
+    );
+  }
+
+  /// IMU service of [session], with its data and SD status subscriptions.
+  WearableConfigurationBleService _createWearableService(
+    _ConnectedDeviceSession session,
+  ) {
     final service = WearableConfigurationBleService(
       session.bleDevice,
       onStateChanged: notifyListeners,
+      // Magnetometer missing or found after a retry, restart after a
+      // firmware fatal error.
+      onImuEvent: (event, details) {
+        logEvent(event, session: session, details: details);
+      },
     );
     session.wearableService = service;
     session.agmBatchesSubscription = service.agmBatchesStream.listen(
@@ -2233,57 +2940,97 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
       (event) {
         session.latestBatteryPercent = event.batteryPercent;
         session.latestFlushFailureRate = event.flushFailureRate;
+        final sdHealth = event.sdHealth;
+        if (sdHealth != null &&
+            sdHealth.state != session.latestSdHealth?.state) {
+          logEvent(
+            'IMU_SD_STATE',
+            session: session,
+            details: sdHealth.description,
+          );
+        }
+        session.latestSdHealth = sdHealth;
+        if (sdHealth != null) {
+          session.sdProblems.update(sdHealth, event.receivedAt);
+        }
         notifyListeners();
       },
     );
+    return service;
+  }
 
-    await service.initialize();
-    if (!service.isReadyToContinue) {
-      throw StateError('${session.deviceName} BLE setup is not complete.');
+  /// Waits for the end of the IMU start sequence (configuration,
+  /// calibrations, START) and returns its last state, or null if the link
+  /// drops meanwhile: the wait then ends at once instead of at the timeout
+  /// of the reply the app is waiting for (up to 32 s).
+  Future<WearableBleSequenceState?> _waitForWearableStart(
+    _ConnectedDeviceSession session,
+    WearableConfigurationBleService service,
+  ) async {
+    if (service.sequenceState == WearableBleSequenceState.streaming) {
+      return WearableBleSequenceState.streaming;
     }
 
-    await service.startConfigurationSequence(
-      odr: configuration.odr,
-      mag: configuration.mag,
-      accG: configuration.accG,
-      gyrDPS: configuration.gyrDPS,
-      calibrationEnabled: configuration.calibrationEnabled,
-    );
+    final result = Completer<WearableBleSequenceState?>();
+    void finish(WearableBleSequenceState? state) {
+      if (!result.isCompleted) {
+        result.complete(state);
+      }
+    }
 
-    final state = service.sequenceState == WearableBleSequenceState.streaming
-        ? WearableBleSequenceState.streaming
-        : await service.sequenceStateStream.firstWhere((state) {
-            return state == WearableBleSequenceState.streaming ||
-                state == WearableBleSequenceState.timeout ||
-                state == WearableBleSequenceState.error ||
-                state == WearableBleSequenceState.stopped;
-          });
-    if (state != WearableBleSequenceState.streaming) {
-      throw StateError('${session.deviceName} did not enter streaming mode.');
+    final stateSubscription = service.sequenceStateStream.listen(
+      (state) {
+        if (state == WearableBleSequenceState.streaming ||
+            state == WearableBleSequenceState.timeout ||
+            state == WearableBleSequenceState.error ||
+            state == WearableBleSequenceState.stopped) {
+          finish(state);
+        }
+      },
+      onDone: () => finish(WearableBleSequenceState.stopped),
+    );
+    final linkSubscription = session.bleDevice.connectionState.listen((state) {
+      if (state == BluetoothConnectionState.disconnected) {
+        finish(null);
+      }
+    });
+    try {
+      return await result.future;
+    } finally {
+      await stateSubscription.cancel();
+      await linkSubscription.cancel();
     }
   }
 
   Future<void> _initializePolarH10(_ConnectedDeviceSession session) async {
     final configuration = session.polarConfiguration;
     if (configuration == null || !configuration.isValid) {
-      throw StateError('${session.deviceName} Polar H10 configuration is invalid.');
+      throw StateError('${session.displayName} Polar H10 configuration is invalid.');
     }
 
     session
       ..polarStatus = PolarH10Status.preparing
       ..polarStreamsStarted = false;
     await session.polarEventsSubscription?.cancel();
+    session.polarListeningSince = DateTime.now();
     session.polarEventsSubscription =
-        PolarH10PlatformService.instance.events.listen(
+        PolarH10PlatformService.forDevice(session.deviceId).events.listen(
       (event) {
         _handlePolarH10Event(session, event);
       },
     );
 
-    await PolarH10PlatformService.instance.prepare(
+    await PolarH10PlatformService.forDevice(session.deviceId).prepare(
       identity: session.polarIdentity,
       configuration: configuration,
     );
+  }
+
+  Future<void> _startRuntimeStreams() {
+    return _streamStartup ??= () async {
+      await startPolarStreamsForAcquisition();
+      await startEnvironmentalV2NotificationsForAcquisition();
+    }();
   }
 
   Future<void> startPolarStreamsForAcquisition() async {
@@ -2292,18 +3039,20 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     }
 
     for (final session in _sessions.where((session) => session.isPolarManaged)) {
+      if (Platform.isAndroid && (_isStopping || _disposed)) return;
       if (session.polarStreamsStarted || !session.isInitialized) {
         continue;
       }
 
       final configuration = session.polarConfiguration;
       if (configuration == null || !configuration.isValid) {
-        session.errorMessage = '${session.deviceName} Polar H10 configuration is invalid.';
+        session.errorMessage = '${session.displayName} Polar H10 configuration is invalid.';
         continue;
       }
 
       try {
-        await PolarH10PlatformService.instance.startStreams(
+        logEvent('POLAR_STREAMS_REQUESTED', session: session);
+        await PolarH10PlatformService.forDevice(session.deviceId).startStreams(
           identity: session.polarIdentity,
           configuration: configuration,
         );
@@ -2311,7 +3060,13 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
           ..polarStreamsStarted = true
           ..polarStatus = _polarStreamingStatus(configuration)
           ..isConnected = true;
+        logEvent('POLAR_STREAMS_STARTED', session: session);
       } catch (error) {
+        logEvent(
+          'POLAR_STREAMS_FAILED',
+          session: session,
+          details: error.toString(),
+        );
         session
           ..polarStatus = PolarH10Status.error
           ..errorMessage = error.toString()
@@ -2398,17 +3153,17 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
   Future<void> _reconnectPolarH10(_ConnectedDeviceSession session) async {
     final configuration = session.polarConfiguration;
     if (configuration == null || !configuration.isValid) {
-      throw StateError('${session.deviceName} Polar H10 configuration is invalid.');
+      throw StateError('${session.displayName} Polar H10 configuration is invalid.');
     }
 
     await session.polarEventsSubscription?.cancel();
     session.polarEventsSubscription =
-        PolarH10PlatformService.instance.events.listen(
+        PolarH10PlatformService.forDevice(session.deviceId).events.listen(
       (event) {
         _handlePolarH10Event(session, event);
       },
     );
-    await PolarH10PlatformService.instance.reconnectAndStart(
+    await PolarH10PlatformService.forDevice(session.deviceId).reconnectAndStart(
       identity: session.polarIdentity,
       configuration: configuration,
     );
@@ -2444,12 +3199,33 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
         _handlePolarH10ConnectionState(session, connectionEvent);
         break;
       case final PolarH10HrSampleEvent hrEvent:
+        if (_isOldPolarData(session, hrEvent.sample.receivedAt, 'HR', 1)) {
+          break;
+        }
         _handlePolarH10HrSample(session, hrEvent.sample);
         break;
       case final PolarH10EcgSamplesEvent ecgEvent:
+        if (ecgEvent.samples.isNotEmpty &&
+            _isOldPolarData(
+              session,
+              ecgEvent.samples.first.receivedAt,
+              'ECG',
+              ecgEvent.samples.length,
+            )) {
+          break;
+        }
         _handlePolarH10EcgSamples(session, ecgEvent.samples);
         break;
       case final PolarH10AccelerometerSamplesEvent accelerometerEvent:
+        if (accelerometerEvent.samples.isNotEmpty &&
+            _isOldPolarData(
+              session,
+              accelerometerEvent.samples.first.receivedAt,
+              'ACC',
+              accelerometerEvent.samples.length,
+            )) {
+          break;
+        }
         _handlePolarH10AccelerometerSamples(
           session,
           accelerometerEvent.samples,
@@ -2466,10 +3242,44 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     }
   }
 
+  /// Polar samples received before this acquisition started listening (a
+  /// packet of the previous acquisition left in the channel between the
+  /// Android side and the app, delivered to the new listener): they are not
+  /// written to the CSV.
+  bool _isOldPolarData(
+    _ConnectedDeviceSession session,
+    DateTime receivedAt,
+    String kind,
+    int sampleCount,
+  ) {
+    final listeningSince = session.polarListeningSince;
+    if (listeningSince == null || !receivedAt.isBefore(listeningSince)) {
+      return false;
+    }
+
+    logEvent(
+      'POLAR_OLD_DATA_DROPPED',
+      session: session,
+      details: '$kind, $sampleCount samples received at '
+          '${AcquisitionEventLog.formatTimestamp(receivedAt)}',
+    );
+    return true;
+  }
+
   void _handlePolarH10ConnectionState(
     _ConnectedDeviceSession session,
     PolarH10ConnectionStateEvent event,
   ) {
+    final message = event.message;
+    if (event.status != session.polarStatus || message != null) {
+      logEvent(
+        'POLAR_STATUS',
+        session: session,
+        details: message == null
+            ? event.status.label
+            : '${event.status.label}: $message',
+      );
+    }
     session.polarStatus = event.status;
     if (event.deviceId != null && event.deviceId!.isNotEmpty) {
       session.polarDeviceId = event.deviceId;
@@ -2511,13 +3321,14 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     _ConnectedDeviceSession session,
     PolarH10HrSample sample,
   ) {
+    _recordRecoveredSample(session);
     session
       ..latestPolarHrSample = sample
       ..isConnected = true;
     unawaited(
       csvLogger.appendPolarHrSample(
         receivedAt: sample.receivedAt,
-        deviceName: session.deviceName,
+        deviceName: session.displayName,
         gpsCoordinates: gpsLocationService.currentCoordinates,
         hrBpm: sample.hrBpm,
       ),
@@ -2532,6 +3343,7 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     if (samples.isEmpty) {
       return;
     }
+    _recordRecoveredSample(session);
 
     session
       ..isConnected = true
@@ -2540,7 +3352,7 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
 
     unawaited(
       csvLogger.appendPolarEcgSamples(
-        deviceName: session.deviceName,
+        deviceName: session.displayName,
         gpsCoordinatesBySample: [
           for (var index = 0; index < samples.length; index += 1)
             gpsLocationService.currentCoordinates,
@@ -2581,6 +3393,7 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     if (samples.isEmpty) {
       return;
     }
+    _recordRecoveredSample(session);
 
     session
       ..isConnected = true
@@ -2590,7 +3403,7 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
 
     unawaited(
       csvLogger.appendPolarAccelerometerSamples(
-        deviceName: session.deviceName,
+        deviceName: session.displayName,
         gpsCoordinatesBySample: [
           for (var index = 0; index < samples.length; index += 1)
             gpsLocationService.currentCoordinates,
@@ -2629,6 +3442,11 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     _ConnectedDeviceSession session,
     PolarH10ErrorEvent event,
   ) {
+    logEvent(
+      'POLAR_ERROR',
+      session: session,
+      details: '${event.code}: ${event.message}',
+    );
     session
       ..polarStatus = PolarH10Status.error
       ..errorMessage = event.message
@@ -2669,7 +3487,7 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
         !_acquisitionStarted ||
         _isStopping ||
         !_openRemoteLocationAuthorized ||
-        !canUseOpenRemote ||
+        !_usesPhoneGpsForOpenRemote ||
         !_sessions.first.isConnected ||
         !mqttService.isConnected) {
       return;
@@ -2711,12 +3529,14 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     _ConnectedDeviceSession session,
     BleNotificationMessage message,
   ) {
+    _recordRecoveredSample(session);
     session.environmentalMessages.add(message);
     _updateEnvironmentalLiveMeasurement(session, message);
     unawaited(
       csvLogger.appendEnvironmentalMessage(
         receivedAt: message.receivedAt,
-        deviceName: session.deviceName,
+        deviceId: session.deviceId,
+        deviceName: session.displayName,
         gpsCoordinates: gpsLocationService.currentCoordinates,
         value: message.value,
       ),
@@ -2733,10 +3553,24 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     _ConnectedDeviceSession session,
     EnvironmentalV2NotificationMessage message,
   ) {
+    _recordRecoveredSample(session);
     final configuration = session.environmentalV2Configuration;
     if (configuration == null ||
         !configuration.isMessageTypeEnabled(message.type)) {
       return;
+    }
+
+    if (!_disposed &&
+        _acquisitionStarted &&
+        !_isStopping &&
+        canUseOpenRemote &&
+        _openRemoteAssetId != null &&
+        identical(_sessions.first, session)) {
+      final publisher = session.environmentalV2OpenRemotePublisher ??=
+          EnvironmentalV2OpenRemotePublisher(mqttService);
+      unawaited(
+        publisher.publish(message: message, configuration: configuration),
+      );
     }
 
     final definition = session.visibleMeasurementsByPrefix[message.type];
@@ -2885,34 +3719,64 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
     _ConnectedDeviceSession session,
     WearableAgmReceivedBatch event,
   ) {
-    final sample = event.firstSample;
-    session.latestWearableSampleReceivedAt = event.receivedAt;
-    final cutoff = event.receivedAt.subtract(
-      _ConnectedDeviceSession.wearableVisibleChartWindow,
+    _recordRecoveredSample(session);
+    // Live charts: about 26 samples per second (1 every 4 at 104 Hz), each
+    // at its aligned phone time (tp), not at the arrival of the notification.
+    final chartPoints = session.wearableChartSampler.pick(
+      odr: session.wearableConfiguration?.odr ?? 104,
+      sensorTimesMs: [for (final sample in event.samples) sample.timestampMs],
+      receivedAt: event.receivedAt,
+      phoneTimes: event.phoneTimes,
     );
-    for (final definition in _wearableMetricDefinitions) {
-      final series = session.wearableMetricSeries[definition.metric];
-      if (series == null) {
-        continue;
-      }
+    if (chartPoints.isNotEmpty) {
+      final windowEnd = chartPoints.last.time;
+      session.wearableChartWindowEnd = windowEnd;
+      final cutoff = windowEnd.subtract(
+        _ConnectedDeviceSession.wearableVisibleChartWindow,
+      );
+      for (final definition in _wearableMetricDefinitions) {
+        final series = session.wearableMetricSeries[definition.metric];
+        if (series == null) {
+          continue;
+        }
 
-      series
-        ..addSample(
-          receivedAt: event.receivedAt,
-          value: _valueForWearableMetric(definition.metric, sample),
-        )
-        ..pruneBefore(cutoff);
+        for (final point in chartPoints) {
+          final sample = event.samples[point.index];
+          if (!_wearableMetricInSample(definition.metric, sample)) {
+            continue;
+          }
+          series.addSample(
+            time: point.time,
+            value: _valueForWearableMetric(definition.metric, sample),
+          );
+        }
+        series.pruneBefore(cutoff);
+      }
     }
 
     final gpsCoordinates = gpsLocationService.currentCoordinates;
     unawaited(
       csvLogger.appendWearableAgmBatch(
         receivedAt: event.receivedAt,
-        deviceName: session.deviceName,
+        deviceName: session.displayName,
         gpsCoordinates: gpsCoordinates,
         samples: event.samples,
+        phoneTimes: event.phoneTimes,
       ),
     );
+
+    // Time alignment: every change of state goes to the event log, with the
+    // real sampling frequency.
+    final alignment = session.wearableService?.timeAlignment;
+    if (alignment != null &&
+        alignment.state != session.loggedTimeAlignmentState) {
+      session.loggedTimeAlignmentState = alignment.state;
+      logEvent(
+        'IMU_TIME_ALIGNMENT',
+        session: session,
+        details: alignment.eventDetails,
+      );
+    }
     notifyListeners();
   }
 
@@ -2932,6 +3796,9 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
       _WearableMetric.gyroscopeX => sample.gyrX,
       _WearableMetric.gyroscopeY => sample.gyrY,
       _WearableMetric.gyroscopeZ => sample.gyrZ,
+      _WearableMetric.magnetometerX => sample.magX,
+      _WearableMetric.magnetometerY => sample.magY,
+      _WearableMetric.magnetometerZ => sample.magZ,
     };
   }
 }
@@ -2945,6 +3812,10 @@ class BluetoothScanningPage extends StatefulWidget {
 
 class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
   final Map<String, ScanResult> _scanResults = {};
+  final Map<String, String> _savedRespiratoryNames = {};
+  final Map<String, TextEditingController> _respiratoryNameControllers = {};
+  late final Future<void> _namesLoaded;
+  bool _isSavingNames = false;
   final Map<String, int> _discoveryOrder = {};
   final Set<String> _connectingDeviceIds = {};
   final _MultiDeviceSessionManager _sessionManager =
@@ -2958,28 +3829,66 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
   bool _sortBySignalStrength = false;
   String? _statusMessage;
 
+  static const Duration _minGapBetweenConnections = Duration(seconds: 3);
+  DateTime? _lastConnectionAt;
+  bool _connectionInProgress = false;
+  Timer? _connectionCooldownTimer;
+
   @override
   void initState() {
     super.initState();
     _sessionManager.addListener(_handleSessionManagerChanged);
     _listenToScanState();
-    unawaited(
-      DeviceAliasStore.load().then((_) {
-        if (mounted) {
-          setState(() {});
-        }
-      }),
-    );
+    _namesLoaded = _loadRespiratoryNames();
   }
 
   @override
   void dispose() {
+    _connectionCooldownTimer?.cancel();
     _sessionManager.removeListener(_handleSessionManagerChanged);
     _scanSubscription?.cancel();
     _isScanningSubscription?.cancel();
     FlutterBluePlus.stopScan();
     unawaited(_sessionManager.disposeSessions());
+    for (final controller in _respiratoryNameControllers.values) {
+      controller.dispose();
+    }
     super.dispose();
+  }
+
+  Future<void> _loadRespiratoryNames() async {
+    try {
+      final names = await RespiratoryDeviceNameStore.loadAll();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _savedRespiratoryNames.addAll(names);
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _statusMessage = 'Could not load saved device names: $error';
+        });
+      }
+    }
+  }
+
+  bool get _hasValidRespiratoryNames {
+    // A pending IMU connection must receive its editable name before continuing.
+    for (final id in _connectingDeviceIds) {
+      final result = _scanResults[id];
+      if (result != null &&
+          _deviceType(result) == KnownDeviceType.respiratoryMonitor) {
+        return false;
+      }
+    }
+    return _sessionManager.sessions.every(
+      (session) => session.type != KnownDeviceType.respiratoryMonitor ||
+          (_respiratoryNameControllers[session.deviceId]
+                  ?.text.trim().isNotEmpty ??
+              false),
+    );
   }
 
   void _handleSessionManagerChanged() {
@@ -2987,11 +3896,7 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
       return;
     }
 
-    _runOutsideBuildPhase(() {
-      if (mounted) {
-        setState(() {});
-      }
-    });
+    setState(() {});
   }
 
   void _listenToScanState() {
@@ -3115,6 +4020,10 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
     final session = _sessionForDeviceId(id);
 
     if (session != null) {
+      if (!session.isConnected && !session.isPolarManaged) {
+        await _reconnectSession(session);
+        return;
+      }
       await _disconnectFromSession(session);
       return;
     }
@@ -3122,9 +4031,70 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
     await _connectToDevice(result);
   }
 
+  bool _sessionIsConnected(String id) {
+    final session = _sessionForDeviceId(id);
+    return session != null &&
+        (session.isConnected || session.isPolarManaged);
+  }
+
+  bool _sessionNeedsReconnect(String id) {
+    final session = _sessionForDeviceId(id);
+    return session != null &&
+        !session.isConnected &&
+        !session.isPolarManaged;
+  }
+
+  /// A device still in the list but not connected (for example after a
+  /// failed initialization, which disconnects every device): connected
+  /// again keeping its configuration.
+  Future<void> _reconnectSession(_ConnectedDeviceSession session) async {
+    final id = session.deviceId;
+    final displayName = session.displayName;
+    if (!await _waitForConnectionSlot(displayName)) {
+      return;
+    }
+
+    setState(() {
+      _connectingDeviceIds.add(id);
+      _statusMessage = 'Reconnecting $displayName...';
+    });
+    try {
+      await _stopScanBeforeConnecting();
+      await _sessionManager.reconnectSessionLink(session);
+      _lastConnectionAt = DateTime.now();
+      _startConnectionCooldownTimer();
+      if (mounted) {
+        setState(() {
+          _statusMessage = 'Connected to $displayName.';
+        });
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _statusMessage = 'Could not reconnect $displayName: $error';
+        });
+      }
+    } finally {
+      _connectionInProgress = false;
+      if (mounted) {
+        setState(() {
+          _connectingDeviceIds.remove(id);
+        });
+        if (!_isScanning) {
+          unawaited(_startScan(clearResults: false));
+        }
+      }
+    }
+  }
+
   Future<void> _connectToDevice(ScanResult result) async {
+    await _namesLoaded;
+    if (!mounted || _isSavingNames) {
+      return;
+    }
     final device = result.device;
     final id = _deviceId(device);
+    final originalName = _originalDeviceName(result);
     final displayName = _displayDeviceName(result);
     final deviceType = _deviceType(result);
 
@@ -3132,14 +4102,21 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
       return;
     }
 
+    _sessionManager.logEvent(
+      'CONNECT_REQUESTED',
+      deviceName: displayName,
+      deviceType: deviceType,
+      details: 'id $id, RSSI ${result.rssi} dBm',
+    );
     setState(() {
       _connectingDeviceIds.add(id);
       _statusMessage = null;
     });
 
+    var connectionSlotTaken = false;
     try {
       if (deviceType == KnownDeviceType.polarH10) {
-        if (_sessionManager.sessions.any(
+        if (!Platform.isAndroid && _sessionManager.sessions.any(
           (session) => session.type == KnownDeviceType.polarH10,
         )) {
           setState(() {
@@ -3154,12 +4131,17 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
         _sessionManager.addConnectedSession(
           _ConnectedDeviceSession(
             deviceId: id,
-            deviceName: displayName,
-            advertisedName: _advertisedDeviceName(result),
+            deviceName: originalName,
             type: deviceType,
             polarAddress: id,
             polarRssi: result.rssi,
           )..isConnected = true,
+        );
+        _sessionManager.logEvent(
+          'POLAR_SELECTED',
+          deviceName: displayName,
+          deviceType: deviceType,
+          details: 'Connected later by the Polar SDK, during the initialization',
         );
         setState(() {
           _statusMessage = 'Connected to $displayName.';
@@ -3170,22 +4152,51 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
         return;
       }
 
-      await device.connect(
-        license: License.nonprofit,
-        timeout: const Duration(seconds: 12),
+      final slotRequestedAt = DateTime.now();
+      if (!await _waitForConnectionSlot(displayName)) {
+        return;
+      }
+      connectionSlotTaken = true;
+      final waitedMs =
+          DateTime.now().difference(slotRequestedAt).inMilliseconds;
+      _sessionManager.logEvent(
+        'CONNECTING',
+        deviceName: displayName,
+        deviceType: deviceType,
+        details: waitedMs >= 200
+            ? 'after waiting $waitedMs ms for the previous connection'
+            : '',
       );
+      await _connectWithRetries(device, displayName, deviceType);
+      _lastConnectionAt = DateTime.now();
+      _sessionManager.logEvent(
+        'CONNECTED',
+        deviceName: displayName,
+        deviceType: deviceType,
+        details: 'MTU ${device.mtuNow}',
+      );
+      _startConnectionCooldownTimer();
 
       if (!mounted) {
         return;
       }
 
+      if (deviceType == KnownDeviceType.respiratoryMonitor) {
+        final controller = _respiratoryNameControllers.putIfAbsent(
+          id,
+          () => TextEditingController(),
+        );
+        controller.text = displayName;
+      }
       _sessionManager.addConnectedSession(
         _ConnectedDeviceSession(
           device: device,
           deviceId: id,
-          deviceName: displayName,
-          advertisedName: _advertisedDeviceName(result),
+          deviceName: originalName,
           type: deviceType,
+          customName: deviceType == KnownDeviceType.respiratoryMonitor
+              ? _savedRespiratoryNames[id]
+              : null,
         ),
       );
       setState(() {
@@ -3195,6 +4206,12 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
         unawaited(_startScan(clearResults: false));
       }
     } catch (error) {
+      _sessionManager.logEvent(
+        'CONNECT_FAILED',
+        deviceName: displayName,
+        deviceType: deviceType,
+        details: error.toString(),
+      );
       if (!mounted) {
         return;
       }
@@ -3202,12 +4219,159 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
       setState(() {
         _statusMessage = 'Could not connect to $displayName: $error';
       });
+      if (!_isScanning) {
+        unawaited(_startScan(clearResults: false));
+      }
     } finally {
+      if (connectionSlotTaken) {
+        _connectionInProgress = false;
+      }
       if (mounted) {
         setState(() {
           _connectingDeviceIds.remove(id);
         });
       }
+    }
+  }
+
+  /// Android often refuses a connection at once (error 133), above all
+  /// while the page is scanning: the scan is stopped first and the
+  /// connection is tried up to [_connectAttempts] times.
+  static const int _connectAttempts = 3;
+  static const Duration _connectRetryDelay = Duration(milliseconds: 1500);
+
+  Future<void> _connectWithRetries(
+    BluetoothDevice device,
+    String displayName,
+    KnownDeviceType deviceType,
+  ) async {
+    await _stopScanBeforeConnecting();
+    for (var attempt = 1; ; attempt += 1) {
+      try {
+        await device.connect(
+          license: License.nonprofit,
+          timeout: const Duration(seconds: 12),
+        );
+        return;
+      } on FlutterBluePlusException catch (error) {
+        final canceled = error.platform == ErrorPlatform.fbp &&
+            error.code == FbpErrorCode.connectionCanceled.index;
+        if (canceled || attempt >= _connectAttempts || !mounted) {
+          rethrow;
+        }
+        _sessionManager.logEvent(
+          'CONNECT_RETRY',
+          deviceName: displayName,
+          deviceType: deviceType,
+          details: 'attempt ${attempt + 1}/$_connectAttempts after: $error',
+        );
+        setState(() {
+          _statusMessage = 'Could not connect to $displayName, retrying '
+              '(${attempt + 1}/$_connectAttempts)...';
+        });
+        await Future<void>.delayed(_connectRetryDelay);
+        if (!mounted) {
+          rethrow;
+        }
+      }
+    }
+  }
+
+  /// Stops the scan of the page before a connection; it starts again after
+  /// the connection (see _connectToDevice).
+  Future<void> _stopScanBeforeConnecting() async {
+    if (!FlutterBluePlus.isScanningNow) {
+      return;
+    }
+    try {
+      await FlutterBluePlus.stopScan();
+    } catch (_) {}
+    // Short pause: some phones refuse a connection started right after the
+    // scan.
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+  }
+
+  Duration get _connectionCooldownRemaining {
+    final lastConnectionAt = _lastConnectionAt;
+    if (lastConnectionAt == null) {
+      return Duration.zero;
+    }
+
+    final remaining = _minGapBetweenConnections -
+        DateTime.now().difference(lastConnectionAt);
+    return remaining > Duration.zero ? remaining : Duration.zero;
+  }
+
+  /// True while a device is connecting (or disconnecting) or the last
+  /// connection is less than [_minGapBetweenConnections] old: the Connect
+  /// buttons are disabled.
+  bool get _isConnectBlocked {
+    return _connectingDeviceIds.isNotEmpty ||
+        _connectionInProgress ||
+        _connectionCooldownRemaining > Duration.zero;
+  }
+
+  String? get _connectionWaitMessage {
+    if (_connectingDeviceIds.isNotEmpty || _connectionInProgress) {
+      return 'Please wait until the connection is complete.';
+    }
+
+    final remaining = _connectionCooldownRemaining;
+    if (remaining <= Duration.zero) {
+      return null;
+    }
+
+    final seconds = (remaining.inMilliseconds / 1000).ceil();
+    return 'Please wait $seconds s before connecting another device.';
+  }
+
+  /// Refreshes the countdown every 0.5 s until the Connect buttons are
+  /// enabled again.
+  void _startConnectionCooldownTimer() {
+    _connectionCooldownTimer?.cancel();
+    _connectionCooldownTimer = Timer.periodic(
+      const Duration(milliseconds: 500),
+      (timer) {
+        if (!mounted) {
+          timer.cancel();
+          return;
+        }
+        if (_connectionCooldownRemaining <= Duration.zero) {
+          timer.cancel();
+        }
+        setState(() {});
+      },
+    );
+  }
+
+  /// Waits until no other device is connecting and at least
+  /// [_minGapBetweenConnections] has passed since the last connection, then
+  /// takes the connection slot. False if the page was closed meanwhile.
+  Future<bool> _waitForConnectionSlot(String displayName) async {
+    var announced = false;
+    while (true) {
+      if (!mounted) {
+        return false;
+      }
+
+      final lastConnectionAt = _lastConnectionAt;
+      final remaining = lastConnectionAt == null
+          ? Duration.zero
+          : _minGapBetweenConnections -
+              DateTime.now().difference(lastConnectionAt);
+      if (!_connectionInProgress && remaining <= Duration.zero) {
+        _connectionInProgress = true;
+        return true;
+      }
+
+      if (!announced) {
+        announced = true;
+        setState(() {
+          _statusMessage =
+              'Waiting a few seconds before connecting $displayName...';
+        });
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 200));
     }
   }
 
@@ -3234,11 +4398,16 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
   }
 
   String _displayDeviceName(ScanResult result) {
-    return DeviceAliasStore.aliasFor(_deviceId(result.device)) ??
-        _advertisedDeviceName(result);
+    if (_deviceType(result) == KnownDeviceType.respiratoryMonitor) {
+      final savedName = _savedRespiratoryNames[_deviceId(result.device)];
+      if (savedName != null) {
+        return savedName;
+      }
+    }
+    return _originalDeviceName(result);
   }
 
-  String _advertisedDeviceName(ScanResult result) {
+  String _originalDeviceName(ScanResult result) {
     final names = _deviceNameCandidates(result);
     final environmentalV2Name =
         KnownDeviceClassifier.environmentalV2NameFrom(names);
@@ -3263,24 +4432,66 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
   }
 
   Future<void> _continueToDeviceConfiguration() async {
-    if (!_sessionManager.hasConnectedDevices) {
+    if (!_sessionManager.hasConnectedDevices ||
+        _connectingDeviceIds.isNotEmpty ||
+        !_hasValidRespiratoryNames ||
+        _isSavingNames) {
       return;
     }
 
-    await _stopScanBeforeNavigation();
-    if (!mounted) {
-      return;
-    }
+    setState(() {
+      _isSavingNames = true;
+    });
+    try {
+      final respiratorySessions = _sessionManager.sessions
+          .where((session) =>
+              session.type == KnownDeviceType.respiratoryMonitor)
+          .toList(growable: false);
+      final names = <String, String>{
+        for (final session in respiratorySessions)
+          session.deviceId:
+              _respiratoryNameControllers[session.deviceId]!.text.trim(),
+      };
+      for (final entry in names.entries) {
+        await RespiratoryDeviceNameStore.save(entry.key, entry.value);
+      }
+      if (!mounted) {
+        return;
+      }
+      for (final session in respiratorySessions) {
+        final name = names[session.deviceId]!;
+        session.customName = name;
+        _respiratoryNameControllers[session.deviceId]!.text = name;
+      }
+      _savedRespiratoryNames.addAll(names);
 
-    unawaited(
-      Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => _MultiDeviceConfigurationPage(
-            manager: _sessionManager,
+      await _stopScanBeforeNavigation();
+      if (!mounted || !_sessionManager.hasConnectedDevices) {
+        return;
+      }
+
+      unawaited(
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => _MultiDeviceConfigurationPage(
+              manager: _sessionManager,
+            ),
           ),
         ),
-      ),
-    );
+      );
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _statusMessage = 'Could not save device names: $error';
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSavingNames = false;
+        });
+      }
+    }
   }
 
   Future<void> _stopScanBeforeNavigation() async {
@@ -3293,7 +4504,7 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
 
   Future<void> _disconnectFromSession(_ConnectedDeviceSession session) async {
     final id = session.deviceId;
-    final displayName = session.deviceName;
+    final displayName = session.displayName;
 
     setState(() {
       _connectingDeviceIds.add(id);
@@ -3317,50 +4528,6 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
         });
       }
     }
-  }
-
-  Future<void> _renameDevice({
-    required String deviceId,
-    required String advertisedName,
-  }) async {
-    await DeviceAliasStore.load();
-    if (!mounted) {
-      return;
-    }
-
-    final result = await showDialog<_DeviceRenameResult>(
-      context: context,
-      builder: (_) => _DeviceRenameDialog(
-        deviceId: deviceId,
-        advertisedName: advertisedName,
-        currentAlias: DeviceAliasStore.aliasFor(deviceId),
-      ),
-    );
-    if (result == null || !mounted) {
-      return;
-    }
-
-    try {
-      await DeviceAliasStore.setAlias(deviceId, result.alias);
-    } catch (error) {
-      if (mounted) {
-        setState(() {
-          _statusMessage = 'Could not save the device name: $error';
-        });
-      }
-      return;
-    }
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {
-      final session = _sessionForDeviceId(deviceId);
-      if (session != null) {
-        session.deviceName =
-            DeviceAliasStore.aliasFor(deviceId) ?? session.advertisedName;
-      }
-    });
   }
 
   String _deviceId(BluetoothDevice device) {
@@ -3496,6 +4663,16 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
                 style: TextStyle(color: _statusMessageColor(context)),
               ),
             ],
+            if (_connectionWaitMessage != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _connectionWaitMessage!,
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
             const SizedBox(height: 16),
             Expanded(
               child: devices.isEmpty && connectedSessions.isEmpty
@@ -3515,47 +4692,41 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
                           const SizedBox(height: 8),
                           for (final session in connectedSessions)
                             ListTile(
+                              key: ValueKey(session.deviceId),
                               contentPadding: EdgeInsets.zero,
                               leading: const Icon(Icons.bluetooth_connected),
-                              title: Text(session.deviceName),
-                              subtitle: Text(
-                                '${session.type.label}\n'
-                                '${session.advertisedName} - ${session.deviceId}',
-                              ),
-                              isThreeLine: true,
-                              trailing: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  IconButton(
-                                    tooltip: 'Rename',
-                                    icon: const Icon(Icons.edit),
-                                    onPressed: _connectingDeviceIds.contains(
-                                      session.deviceId,
+                              title: session.type ==
+                                      KnownDeviceType.respiratoryMonitor
+                                  ? TextField(
+                                      controller: _respiratoryNameControllers[
+                                          session.deviceId],
+                                      enabled: !_isSavingNames,
+                                      decoration: InputDecoration(
+                                        labelText: 'Device name',
+                                        errorText: _respiratoryNameControllers[
+                                                    session.deviceId]!
+                                                .text.trim().isEmpty
+                                            ? 'Enter a device name'
+                                            : null,
+                                      ),
+                                      onChanged: (_) => setState(() {}),
                                     )
-                                        ? null
-                                        : () => unawaited(
-                                              _renameDevice(
-                                                deviceId: session.deviceId,
-                                                advertisedName:
-                                                    session.advertisedName,
-                                              ),
-                                            ),
-                                  ),
-                                  FilledButton(
-                                    onPressed: _connectingDeviceIds.contains(
-                                      session.deviceId,
-                                    )
-                                        ? null
-                                        : () => _disconnectFromSession(session),
-                                    child: Text(
-                                      _connectingDeviceIds.contains(
-                                        session.deviceId,
-                                      )
-                                          ? 'Wait'
-                                          : 'Disconnect',
-                                    ),
-                                  ),
-                                ],
+                                  : Text(session.displayName),
+                              subtitle: Text(session.type.label),
+                              trailing: FilledButton(
+                                onPressed: _isSavingNames ||
+                                    _connectingDeviceIds.contains(
+                                  session.deviceId,
+                                )
+                                    ? null
+                                    : () => _disconnectFromSession(session),
+                                child: Text(
+                                  _connectingDeviceIds.contains(
+                                    session.deviceId,
+                                  )
+                                      ? 'Wait'
+                                      : 'Disconnect',
+                                ),
                               ),
                             ),
                           const Divider(height: 24),
@@ -3571,21 +4742,18 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
                           _BluetoothScanResultTile(
                             result: result,
                             displayName: _displayDeviceName(result),
-                            advertisedName: _advertisedDeviceName(result),
                             deviceId: _deviceId(result.device),
-                            onRename: () => unawaited(
-                              _renameDevice(
-                                deviceId: _deviceId(result.device),
-                                advertisedName: _advertisedDeviceName(result),
-                              ),
-                            ),
                             deviceType: _deviceType(result),
-                            isConnected:
-                                _sessionForDeviceId(_deviceId(result.device)) !=
-                                    null,
-                            isBusy: _connectingDeviceIds.contains(
+                            isConnected: _sessionIsConnected(
                               _deviceId(result.device),
                             ),
+                            needsReconnect: _sessionNeedsReconnect(
+                              _deviceId(result.device),
+                            ),
+                            isBusy: _isSavingNames || _connectingDeviceIds.contains(
+                              _deviceId(result.device),
+                            ),
+                            isBlocked: _isConnectBlocked,
                             onPressed: () => unawaited(_toggleConnection(result)),
                           ),
                           const Divider(height: 1),
@@ -3600,7 +4768,14 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
                 width: double.infinity,
                 height: 52,
                 child: FilledButton(
-                  onPressed: _sessionManager.hasConnectedDevices
+                  // Off while any device is still connecting (not only the
+                  // IMUs, which also wait for their name field): a device
+                  // whose connection fails after Continue would be left out
+                  // with the error shown on this page only.
+                  onPressed: _sessionManager.hasConnectedDevices &&
+                          _connectingDeviceIds.isEmpty &&
+                          _hasValidRespiratoryNames &&
+                          !_isSavingNames
                       ? _continueToDeviceConfiguration
                       : null,
                   child: const Text('Continue'),
@@ -3614,152 +4789,37 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
   }
 }
 
-class _DeviceRenameResult {
-  const _DeviceRenameResult(this.alias);
-
-  /// Null restores the advertised name.
-  final String? alias;
-}
-
-class _DeviceRenameDialog extends StatefulWidget {
-  const _DeviceRenameDialog({
-    required this.deviceId,
-    required this.advertisedName,
-    required this.currentAlias,
-  });
-
-  final String deviceId;
-  final String advertisedName;
-  final String? currentAlias;
-
-  @override
-  State<_DeviceRenameDialog> createState() => _DeviceRenameDialogState();
-}
-
-class _DeviceRenameDialogState extends State<_DeviceRenameDialog> {
-  late final TextEditingController _controller;
-  String? _errorText;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = TextEditingController(
-      text: widget.currentAlias ?? widget.advertisedName,
-    );
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  void _save() {
-    final alias = DeviceAliasStore.normalize(_controller.text);
-    if (alias.isEmpty) {
-      setState(() {
-        _errorText = 'Enter a name.';
-      });
-      return;
-    }
-
-    if (alias == widget.advertisedName) {
-      Navigator.of(context).pop(const _DeviceRenameResult(null));
-      return;
-    }
-
-    if (DeviceAliasStore.deviceIdUsingAlias(
-          alias,
-          exceptDeviceId: widget.deviceId,
-        ) !=
-        null) {
-      setState(() {
-        _errorText = 'Another device already uses this name.';
-      });
-      return;
-    }
-
-    Navigator.of(context).pop(_DeviceRenameResult(alias));
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return AlertDialog(
-      title: const Text('Rename device'),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'Advertised name: ${widget.advertisedName}\nID: ${widget.deviceId}',
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _controller,
-            autofocus: true,
-            maxLength: DeviceAliasStore.maxLength,
-            textInputAction: TextInputAction.done,
-            decoration: InputDecoration(
-              labelText: 'Name',
-              errorText: _errorText,
-            ),
-            onSubmitted: (_) => _save(),
-          ),
-          Text(
-            'Saved on this phone. Used in the app and in the CSV file.',
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-        ],
-      ),
-      actions: [
-        if (widget.currentAlias != null)
-          TextButton(
-            onPressed: () =>
-                Navigator.of(context).pop(const _DeviceRenameResult(null)),
-            child: const Text('Reset'),
-          ),
-        TextButton(
-          onPressed: () => Navigator.of(context).pop(),
-          child: const Text('Cancel'),
-        ),
-        FilledButton(
-          onPressed: _save,
-          child: const Text('Save'),
-        ),
-      ],
-    );
-  }
-}
-
 class _BluetoothScanResultTile extends StatelessWidget {
   const _BluetoothScanResultTile({
     required this.result,
     required this.displayName,
-    required this.advertisedName,
     required this.deviceId,
     required this.deviceType,
     required this.isConnected,
+    required this.needsReconnect,
     required this.isBusy,
+    required this.isBlocked,
     required this.onPressed,
-    required this.onRename,
   });
 
   final ScanResult result;
   final String displayName;
-  final String advertisedName;
   final String deviceId;
   final KnownDeviceType deviceType;
   final bool isConnected;
+
+  /// Still in the list but not connected (for example after a failed
+  /// initialization): "Reconnect".
+  final bool needsReconnect;
   final bool isBusy;
+  // Another device is connecting or has just connected: Connect is disabled
+  // (see _BluetoothScanningPageState._isConnectBlocked).
+  final bool isBlocked;
   final VoidCallback onPressed;
-  final VoidCallback onRename;
 
   @override
   Widget build(BuildContext context) {
     final isUnsupported = deviceType == KnownDeviceType.unsupported;
-    final advertisedSuffix =
-        displayName == advertisedName ? '' : ' - $advertisedName';
 
     return ListTile(
       contentPadding: EdgeInsets.zero,
@@ -3767,30 +4827,22 @@ class _BluetoothScanResultTile extends StatelessWidget {
       subtitle: Text(
         isUnsupported
             ? '$displayName\n$deviceId - RSSI ${result.rssi} dBm'
-            : '${deviceType.label}$advertisedSuffix\n'
-                '$deviceId - RSSI ${result.rssi} dBm',
+            : '${deviceType.label}\n$deviceId - RSSI ${result.rssi} dBm',
       ),
       isThreeLine: true,
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (!isUnsupported)
-            IconButton(
-              tooltip: 'Rename',
-              icon: const Icon(Icons.edit),
-              onPressed: isBusy ? null : onRename,
-            ),
-          FilledButton(
-            onPressed: isUnsupported || isBusy ? null : onPressed,
-            child: Text(
-              isBusy
-                  ? 'Wait'
+      trailing: FilledButton(
+        onPressed: isUnsupported || isBusy || (isBlocked && !isConnected)
+            ? null
+            : onPressed,
+        child: Text(
+          isBusy
+              ? 'Wait'
+              : needsReconnect
+                  ? 'Reconnect'
                   : isConnected
                       ? 'Disconnect'
                       : 'Connect',
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -3828,11 +4880,7 @@ class _MultiDeviceConfigurationPageState
       return;
     }
 
-    _runOutsideBuildPhase(() {
-      if (mounted) {
-        setState(() {});
-      }
-    });
+    setState(() {});
   }
 
   Future<void> _openSessionConfiguration(
@@ -3843,7 +4891,6 @@ class _MultiDeviceConfigurationPageState
         await Navigator.of(context).push(
           MaterialPageRoute<void>(
             builder: (_) => DeviceConfigurationPage(
-              device: session.bleDevice,
               initialConfiguration: session.environmentalConfiguration,
               onConfigurationConfirmed: (configuration) {
                 widget.manager.configureEnvironmental(session, configuration);
@@ -3871,8 +4918,6 @@ class _MultiDeviceConfigurationPageState
         await Navigator.of(context).push(
           MaterialPageRoute<void>(
             builder: (_) => WearableDeviceConfigurationPage(
-              device: session.bleDevice,
-              deviceName: session.deviceName,
               initialConfiguration: session.wearableConfiguration,
               onConfigurationConfirmed: (configuration) {
                 widget.manager.configureWearable(session, configuration);
@@ -3885,7 +4930,7 @@ class _MultiDeviceConfigurationPageState
         await Navigator.of(context).push(
           MaterialPageRoute<void>(
             builder: (_) => PolarH10ConfigurationPage(
-              deviceName: session.deviceName,
+              deviceName: session.displayName,
               initialConfiguration: session.polarConfiguration,
               onConfigurationConfirmed: (configuration) {
                 widget.manager.configurePolarH10(session, configuration);
@@ -3900,7 +4945,7 @@ class _MultiDeviceConfigurationPageState
   }
 
   void _openAcquisitionInitialization() {
-    if (!widget.manager.allConnectedDevicesConfigured) {
+    if (!widget.manager.allDevicesConfigured) {
       return;
     }
 
@@ -3936,9 +4981,18 @@ class _MultiDeviceConfigurationPageState
                       final session = sessions[index];
                       return Card(
                         child: ListTile(
-                          title: Text(session.deviceName),
-                          subtitle: Text(session.type.label),
-                          leading: const Icon(Icons.bluetooth_connected),
+                          title: Text(session.displayName),
+                          subtitle: Text(
+                            session.isConnected || session.isPolarManaged
+                                ? session.type.label
+                                : '${session.type.label} - Disconnected, '
+                                    'reconnected at the start',
+                          ),
+                          leading: Icon(
+                            session.isConnected || session.isPolarManaged
+                                ? Icons.bluetooth_connected
+                                : Icons.bluetooth_disabled,
+                          ),
                           trailing: session.isConfigured
                               ? Icon(
                                   Icons.check_circle,
@@ -3959,7 +5013,7 @@ class _MultiDeviceConfigurationPageState
               width: double.infinity,
               height: 52,
               child: FilledButton(
-                onPressed: widget.manager.allConnectedDevicesConfigured
+                onPressed: widget.manager.allDevicesConfigured
                     ? _openAcquisitionInitialization
                     : null,
                 child: const Text('Continue'),
@@ -3988,13 +5042,34 @@ class _MultiDeviceAcquisitionInitializationPageState
     extends State<_MultiDeviceAcquisitionInitializationPage> {
   bool _isInitializing = true;
   String? _errorMessage;
+  // Calibration instructions with a countdown.
+  Timer? _instructionRefreshTimer;
 
   @override
   void initState() {
     super.initState();
+    widget.manager.addListener(_handleManagerChanged);
+    _instructionRefreshTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && _isInitializing) {
+        setState(() {});
+      }
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _startInitialization();
     });
+  }
+
+  @override
+  void dispose() {
+    widget.manager.removeListener(_handleManagerChanged);
+    _instructionRefreshTimer?.cancel();
+    super.dispose();
+  }
+
+  void _handleManagerChanged() {
+    if (mounted && _isInitializing) {
+      setState(() {});
+    }
   }
 
   Future<void> _startInitialization() async {
@@ -4028,6 +5103,29 @@ class _MultiDeviceAcquisitionInitializationPageState
     }
   }
 
+  Widget _buildInitializationProgress(BuildContext context) {
+    final instruction = widget.manager.initializationInstruction;
+    if (instruction == null) {
+      return const CircularProgressIndicator();
+    }
+
+    return Padding(
+      padding: const EdgeInsets.all(24),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const CircularProgressIndicator(),
+          const SizedBox(height: 24),
+          Text(
+            instruction,
+            textAlign: TextAlign.center,
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return PopScope(
@@ -4038,7 +5136,7 @@ class _MultiDeviceAcquisitionInitializationPageState
         ),
         body: Center(
           child: _isInitializing
-              ? const CircularProgressIndicator()
+              ? _buildInitializationProgress(context)
               : Padding(
                   padding: const EdgeInsets.all(24),
                   child: Column(
@@ -4052,8 +5150,19 @@ class _MultiDeviceAcquisitionInitializationPageState
                           color: Theme.of(context).colorScheme.error,
                         ),
                       ),
+                      const SizedBox(height: 8),
+                      const Text(
+                        'Retry starts the initialization again and reconnects '
+                        'the disconnected devices.',
+                        textAlign: TextAlign.center,
+                      ),
                       const SizedBox(height: 16),
                       FilledButton(
+                        onPressed: () => unawaited(_startInitialization()),
+                        child: const Text('Retry'),
+                      ),
+                      const SizedBox(height: 8),
+                      OutlinedButton(
                         onPressed: () => Navigator.of(context).pop(),
                         child: const Text('Back'),
                       ),
@@ -4080,22 +5189,45 @@ class _MultiDeviceAcquisitionPage extends StatefulWidget {
 
 class _MultiDeviceAcquisitionPageState
     extends State<_MultiDeviceAcquisitionPage> with WidgetsBindingObserver {
+  bool _stopConfirmationOpen = false;
+  // Disconnections whose alert was closed with "Stop retrying".
   final Set<String> _dismissedBleAlertKeys = {};
   Timer? _bleAlertBeepTimer;
-  BuildContext? _bleAlertDialogContext;
-  bool _bleAlertDialogOpen = false;
+  // Keeps the IMU "samples received" indicators current even when no data
+  // arrive.
+  Timer? _receptionRefreshTimer;
+  final _ImuNoDataAlert _noDataAlert = _ImuNoDataAlert();
+  final _ImuSdAlert _sdAlert = _ImuSdAlert();
+  // Device cards left open by the user. The list builds only
+  // the visible cards: a card that scrolled off the screen was destroyed and
+  // came back closed (shorter), so the list jumped. Now a card that comes
+  // back is rebuilt open if it was open.
+  final Set<String> _expandedDeviceIds = {};
 
   @override
   void initState() {
     super.initState();
+    if (widget.manager.sessions.length == 1) {
+      _expandedDeviceIds.add(widget.manager.sessions.first.deviceId);
+    }
     WidgetsBinding.instance.addObserver(this);
+    _receptionRefreshTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) {
+        setState(() {});
+        _checkImuNoData();
+      }
+    });
     widget.manager.addListener(_handleManagerChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _syncBleDisconnectionAlertDialog();
-      unawaited(widget.manager.startPolarStreamsForAcquisition());
-      unawaited(
-        widget.manager.startEnvironmentalV2NotificationsForAcquisition(),
-      );
+      _syncBleDisconnectionAlert();
+      // On Android the manager starts these streams itself at the end of the
+      // initialization (they must not depend on this page).
+      if (!Platform.isAndroid) {
+        unawaited(widget.manager.startPolarStreamsForAcquisition());
+        unawaited(
+          widget.manager.startEnvironmentalV2NotificationsForAcquisition(),
+        );
+      }
     });
   }
 
@@ -4103,16 +5235,53 @@ class _MultiDeviceAcquisitionPageState
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     widget.manager.removeListener(_handleManagerChanged);
-    widget.manager.cancelAutomaticBleReconnect();
+    // On Android the acquisition belongs to the manager, not to this page:
+    // closing the page does not stop the automatic reconnection.
+    if (!Platform.isAndroid) widget.manager.cancelAutomaticBleReconnect();
+    _receptionRefreshTimer?.cancel();
+    _noDataAlert.clear();
+    _sdAlert.clear();
     _stopBleAlertAlarm();
     super.dispose();
+  }
+
+  /// Data watchdog: IMUs still connected but silent.
+  void _checkImuNoData() {
+    if (widget.manager.isStopping) {
+      _noDataAlert.clear();
+      _sdAlert.clear();
+      return;
+    }
+
+    // SD problems of the IMUs: the notification stays until the stop.
+    _sdAlert.update(
+      widget.manager.sessions.where(
+        (session) => session.type == KnownDeviceType.respiratoryMonitor,
+      ),
+    );
+
+    final now = DateTime.now();
+    final disconnected =
+        widget.manager.disconnectedSessionsDuringAcquisition.toSet();
+    _noDataAlert.update(
+      silentDevices: [
+        for (final session in widget.manager.sessions)
+          if (session.type == KnownDeviceType.respiratoryMonitor &&
+              !disconnected.contains(session) &&
+              session.wearableService?.noDataFor(now) != null)
+            session.displayName,
+      ],
+      now: now,
+      canRepeatVibration: _ActiveAcquisitionRuntime.isForegroundVisible &&
+          _bleAlertBeepTimer == null,
+    );
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        _syncBleDisconnectionAlertDialog();
+        _syncBleDisconnectionAlert();
       });
       return;
     }
@@ -4125,77 +5294,45 @@ class _MultiDeviceAcquisitionPageState
       return;
     }
 
-    _runOutsideBuildPhase(() {
-      if (!mounted) {
-        return;
-      }
-      setState(() {});
-      _syncBleDisconnectionAlertDialog();
-    });
+    setState(() {});
+    _syncBleDisconnectionAlert();
   }
 
-  void _syncBleDisconnectionAlertDialog() {
-    if (!mounted) {
-      return;
-    }
-
-    final disconnectedSessions =
-        widget.manager.disconnectedSessionsDuringAcquisition;
-    if (_bleAlertDialogOpen) {
-      if (disconnectedSessions.isEmpty || _visibleBleAlertSessions.isEmpty) {
-        _closeBleAlertDialog(dismissCurrentDevices: false);
-      }
-      return;
-    }
-
-    if (!_ActiveAcquisitionRuntime.isForegroundVisible) {
-      return;
-    }
-
-    final visibleSessions = _visibleBleAlertSessions;
-    if (visibleSessions.isEmpty) {
-      return;
-    }
-
-    _showBleAlertDialog();
+  /// The disconnection alert is a panel of this page, not a dialog over it:
+  /// the app stays usable while a device is disconnected.
+  bool get _isBleAlertVisible {
+    return Platform.isAndroid &&
+        !widget.manager.isStopping &&
+        _visibleBleAlertSessions.isNotEmpty;
   }
 
-  void _showBleAlertDialog() {
-    if (_bleAlertDialogOpen || !mounted) {
+  /// Vibration of the disconnection alert: every 5 s while the panel is on
+  /// the screen.
+  void _syncBleDisconnectionAlert() {
+    if (!mounted || !Platform.isAndroid) {
       return;
     }
 
-    _bleAlertDialogOpen = true;
-    _startBleAlertAlarm();
-    unawaited(
-      showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (dialogContext) {
-          _bleAlertDialogContext = dialogContext;
-          return AnimatedBuilder(
-            animation: widget.manager,
-            builder: (context, _) {
-              final items = _visibleBleAlertSessions
-                  .map(_bleAlertItemForSession)
-                  .toList(growable: false);
-              return _BleDisconnectionAlertDialog(
-                items: items,
-                onClose: () {
-                  _closeBleAlertDialog(dismissCurrentDevices: true);
-                },
-              );
-            },
-          );
-        },
-      ).whenComplete(() {
-        _bleAlertDialogOpen = false;
-        _bleAlertDialogContext = null;
-        _stopBleAlertAlarm();
-        if (mounted) {
-          setState(() {});
-        }
-      }),
+    if (!_isBleAlertVisible || !_ActiveAcquisitionRuntime.isForegroundVisible) {
+      _stopBleAlertAlarm();
+      return;
+    }
+
+    if (_bleAlertBeepTimer == null) {
+      _startBleAlertAlarm();
+    }
+  }
+
+  Widget _buildBleDisconnectionAlert() {
+    if (!_isBleAlertVisible) {
+      return const SizedBox.shrink();
+    }
+
+    return _BleDisconnectionAlertPanel(
+      items: _visibleBleAlertSessions
+          .map(_bleAlertItemForSession)
+          .toList(growable: false),
+      onStopRetrying: _stopRetryingBleReconnect,
     );
   }
 
@@ -4204,43 +5341,37 @@ class _MultiDeviceAcquisitionPageState
   ) {
     return _BleDisconnectionAlertItem(
       id: session.deviceId,
-      deviceName: session.deviceName,
+      deviceName: session.displayName,
       status: session.reconnectStatus,
-      reconnectEnabled:
-          !widget.manager.isBleReconnectOperationInProgress &&
-              !widget.manager.isStopping,
       failureMessage: session.reconnectFailureMessage,
-      onReconnect: () {
-        unawaited(widget.manager.reconnectDisconnectedSession(session));
-      },
     );
   }
 
-  void _closeBleAlertDialog({required bool dismissCurrentDevices}) {
-    if (dismissCurrentDevices) {
-      final visibleSessions = _visibleBleAlertSessions;
+  /// "Stop retrying": closes the alert of the devices shown in it (panel
+  /// and vibration) and stops reconnecting them automatically. "Retry" in
+  /// the card of the device starts again.
+  void _stopRetryingBleReconnect() {
+    final visibleSessions = _visibleBleAlertSessions;
+    setState(() {
       for (final session in visibleSessions) {
         _dismissedBleAlertKeys.add(_bleAlertKey(session));
       }
-      widget.manager.dismissAutomaticBleReconnectForSessions(visibleSessions);
-    }
+    });
+    widget.manager.dismissAutomaticBleReconnectForSessions(visibleSessions);
+    _syncBleDisconnectionAlert();
+  }
 
-    _stopBleAlertAlarm();
-    final dialogContext = _bleAlertDialogContext;
-    _bleAlertDialogContext = null;
-    if (dialogContext != null) {
-      Navigator.of(dialogContext).pop();
-    }
+  void _resumeBleReconnect(_ConnectedDeviceSession session) {
+    setState(() {
+      _dismissedBleAlertKeys.remove(_bleAlertKey(session));
+    });
+    widget.manager.resumeAutomaticBleReconnect(session);
+    _syncBleDisconnectionAlert();
   }
 
   void _startBleAlertAlarm() {
     _stopBleAlertAlarm();
     _playBleAlertCue();
-    if (!Platform.isAndroid) {
-      // iOS: un solo avviso per disconnessione, niente ripetizione.
-      return;
-    }
-
     _bleAlertBeepTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       _playBleAlertCue();
     });
@@ -4252,13 +5383,12 @@ class _MultiDeviceAcquisitionPageState
   }
 
   void _playBleAlertCue() {
-    if (Platform.isAndroid) {
-      unawaited(
-        AndroidAcquisitionForegroundService.playBleDisconnectionAlarmCue(),
-      );
+    if (!Platform.isAndroid) {
+      return;
     }
 
-    unawaited(SystemSound.play(SystemSoundType.alert).catchError((_) {}));
+    // Vibration only, no sound.
+    unawaited(AndroidAcquisitionForegroundService.vibrateBleDisconnectionAlert());
     unawaited(HapticFeedback.vibrate().catchError((_) {}));
   }
 
@@ -4270,6 +5400,24 @@ class _MultiDeviceAcquisitionPageState
     return widget.manager.disconnectedSessionsDuringAcquisition.where((session) {
       return !_dismissedBleAlertKeys.contains(_bleAlertKey(session));
     }).toList(growable: false);
+  }
+
+  Future<void> _requestStopAcquisition() async {
+    if (!mounted || _stopConfirmationOpen || widget.manager.isStopping) {
+      return;
+    }
+
+    _stopConfirmationOpen = true;
+    final bool confirmed;
+    try {
+      confirmed = await _confirmStopAcquisition(context);
+    } finally {
+      _stopConfirmationOpen = false;
+    }
+    if (!mounted || !confirmed) {
+      return;
+    }
+    await _stopAcquisition();
   }
 
   Future<void> _stopAcquisition() async {
@@ -4287,6 +5435,7 @@ class _MultiDeviceAcquisitionPageState
         MaterialPageRoute<void>(
           builder: (_) => _MultiDeviceAcquisitionCompletedPage(
             csvLogger: widget.manager.csvLogger,
+            sdProblems: widget.manager.sdProblemsByImu,
           ),
         ),
       );
@@ -4314,16 +5463,19 @@ class _MultiDeviceAcquisitionPageState
           children: [
             _buildConnectedCounter(context),
             _buildBackgroundStatus(context),
+            _buildBleDisconnectionAlert(),
             Expanded(
               child: ListView.separated(
                 padding: const EdgeInsets.all(16),
                 itemCount: widget.manager.sessions.length,
                 separatorBuilder: (_, _) => const SizedBox(height: 12),
                 itemBuilder: (context, index) {
+                  final session = widget.manager.sessions[index];
                   return _buildDeviceSection(
                     context,
-                    widget.manager.sessions[index],
-                    initiallyExpanded: widget.manager.sessions.length == 1,
+                    session,
+                    initiallyExpanded:
+                        _expandedDeviceIds.contains(session.deviceId),
                   );
                 },
               ),
@@ -4415,15 +5567,27 @@ class _MultiDeviceAcquisitionPageState
     final disconnected = !session.isConnected;
 
     return Card(
+      // One key per device: the open/closed state follows the device even if
+      // the list changes.
+      key: ValueKey<String>('acquisition-device-${session.deviceId}'),
       child: ExpansionTile(
         initiallyExpanded: initiallyExpanded,
+        onExpansionChanged: (expanded) {
+          if (expanded) {
+            _expandedDeviceIds.add(session.deviceId);
+          } else {
+            _expandedDeviceIds.remove(session.deviceId);
+          }
+        },
         leading: Icon(
           disconnected ? Icons.bluetooth_disabled : Icons.bluetooth_connected,
           color: disconnected ? colorScheme.error : colorScheme.primary,
         ),
-        title: Text(session.deviceName),
-        subtitle: Text(
-          disconnected ? '${session.type.label} - Disconnected' : session.type.label,
+        title: Text(session.displayName),
+        subtitle: _buildDeviceSubtitle(
+          context,
+          session,
+          disconnected: disconnected,
         ),
         childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
         children: [
@@ -4445,11 +5609,42 @@ class _MultiDeviceAcquisitionPageState
     );
   }
 
+  /// Type and connection state. For an IMU with SD problems: "IMU - SD not
+  /// saving" (red, while it lasts) or "IMU - SD problem earlier" (orange),
+  /// visible also with the card closed.
+  Widget _buildDeviceSubtitle(
+    BuildContext context,
+    _ConnectedDeviceSession session, {
+    required bool disconnected,
+  }) {
+    final problems = session.sdProblems;
+    final sdOngoing = problems.ongoing != null;
+    final parts = [
+      // Short type name, to leave room for the SD text.
+      problems.isEmpty ? session.type.label : 'IMU',
+      if (disconnected) 'Disconnected',
+      if (problems.isNotEmpty) sdOngoing ? 'SD not saving' : 'SD problem earlier',
+    ];
+
+    return Text(
+      parts.join(' - '),
+      style: problems.isEmpty
+          ? null
+          : TextStyle(
+              color: sdOngoing
+                  ? Theme.of(context).colorScheme.error
+                  : Colors.orange.shade800,
+            ),
+    );
+  }
+
   Widget _buildDisconnectedBanner(
     BuildContext context,
     _ConnectedDeviceSession session,
   ) {
     final colorScheme = Theme.of(context).colorScheme;
+    // Automatic reconnection stopped with "Stop retrying".
+    final retryStopped = _dismissedBleAlertKeys.contains(_bleAlertKey(session));
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
@@ -4466,10 +5661,20 @@ class _MultiDeviceAcquisitionPageState
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  session.reconnectFailureMessage ?? session.reconnectStatus.label,
+                  retryStopped
+                      ? 'Disconnected. Automatic reconnection stopped.'
+                      : session.reconnectFailureMessage ??
+                          session.reconnectStatus.label,
                   style: TextStyle(color: colorScheme.onErrorContainer),
                 ),
               ),
+              if (retryStopped)
+                TextButton(
+                  onPressed: widget.manager.isStopping
+                      ? null
+                      : () => _resumeBleReconnect(session),
+                  child: const Text('Retry'),
+                ),
             ],
           ),
         ),
@@ -4629,18 +5834,35 @@ class _MultiDeviceAcquisitionPageState
     BuildContext context,
     _ConnectedDeviceSession session,
   ) {
+    final sensorMask = session.wearableService?.configuredSensorMask ??
+        session.wearableConfiguration?.sensorMask;
     return Column(
       children: [
         _WearableStatusBoxes(
           batteryPercent: session.latestBatteryPercent,
           flushFailureRate: session.latestFlushFailureRate,
+          sdHealth: session.latestSdHealth,
+          sdProblems: session.sdProblems,
+          onSdProblemsTap: () => _showSdProblemsDialog(context, [
+            _ImuSdProblems(
+              deviceName: session.displayName,
+              history: session.sdProblems,
+            ),
+          ]),
+          receptionMonitor: session.wearableService?.receptionMonitor,
+          timeAlignment: session.wearableService?.timeAlignment,
+          calibrationInstruction:
+              session.wearableService?.calibrationInstruction,
+          magCalibrationWarning: session.wearableService?.magCalibrationWarning,
+          magnetometerWarning: session.wearableService?.magnetometerWarning,
+          noDataThreshold: session.wearableService?.noDataAlertThreshold,
         ),
         const SizedBox(height: 12),
-        for (final definition in _wearableMetricDefinitions) ...[
+        for (final definition in _wearableMetricDefinitionsFor(sensorMask)) ...[
           _WearableMetricChartCard(
             definition: definition,
             series: session.wearableMetricSeries[definition.metric]!,
-            windowEnd: session.latestWearableSampleReceivedAt,
+            windowEnd: session.wearableChartWindowEnd,
             windowDuration: _ConnectedDeviceSession.wearableVisibleChartWindow,
             formatTime: _formatDashboardTime,
           ),
@@ -4776,7 +5998,7 @@ class _MultiDeviceAcquisitionPageState
         width: double.infinity,
         height: 48,
         child: FilledButton(
-          onPressed: widget.manager.isStopping ? null : _stopAcquisition,
+          onPressed: widget.manager.isStopping ? null : _requestStopAcquisition,
           child: Text(
             widget.manager.isStopping ? 'Stopping...' : 'Stop acquisition',
           ),
@@ -4794,41 +6016,359 @@ class _MultiDeviceAcquisitionPageState
   }
 }
 
+class _ImuNoDataAlert {
+  static const Duration _repeatEvery = Duration(seconds: 5);
+
+  final Set<String> _silentDevices = {};
+  DateTime? _lastCueAt;
+
+  /// [silentDevices]: names of the IMUs without data beyond their threshold.
+  void update({
+    required Iterable<String> silentDevices,
+    required DateTime now,
+    required bool canRepeatVibration,
+  }) {
+    if (!Platform.isAndroid) {
+      return;
+    }
+
+    final names = silentDevices.toSet();
+    if (names.isEmpty) {
+      clear();
+      return;
+    }
+
+    final added = names.difference(_silentDevices);
+    final changed = added.isNotEmpty || names.length != _silentDevices.length;
+    _silentDevices
+      ..clear()
+      ..addAll(names);
+    if (changed) {
+      final sorted = names.toList()..sort();
+      unawaited(
+        AndroidAcquisitionForegroundService.showImuNoDataAlert(
+          text: '${sorted.join(', ')}: no data. Check that the IMU is on '
+              'and close to the phone.',
+          alert: added.isNotEmpty,
+        ),
+      );
+    }
+    if (added.isNotEmpty) {
+      // The notification itself vibrates.
+      _lastCueAt = now;
+      return;
+    }
+
+    final lastCueAt = _lastCueAt;
+    if (canRepeatVibration &&
+        (lastCueAt == null || now.difference(lastCueAt) >= _repeatEvery)) {
+      _lastCueAt = now;
+      unawaited(
+        AndroidAcquisitionForegroundService.vibrateBleDisconnectionAlert(),
+      );
+    }
+  }
+
+  void clear() {
+    if (_silentDevices.isEmpty) {
+      return;
+    }
+    _silentDevices.clear();
+    _lastCueAt = null;
+    unawaited(AndroidAcquisitionForegroundService.clearImuNoDataAlert());
+  }
+}
+
+/// The SD problems of one IMU with its name, for the completed page and the
+/// details popup.
+class _ImuSdProblems {
+  const _ImuSdProblems({required this.deviceName, required this.history});
+
+  final String deviceName;
+  final SdProblemHistory history;
+}
+
+/// Popup with every period in which the SD of the given IMUs did not save.
+void _showSdProblemsDialog(BuildContext context, List<_ImuSdProblems> imus) {
+  final now = DateTime.now();
+  unawaited(
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        final textTheme = Theme.of(dialogContext).textTheme;
+        return AlertDialog(
+          scrollable: true,
+          title: const Text('SD card problems'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final imu in imus) ...[
+                Text(
+                  '${imu.deviceName}: ${imu.history.summaryAt(now)}',
+                  style: textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                for (final period in imu.history.periods)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Text(period.detailsAt(now)),
+                  ),
+                const SizedBox(height: 12),
+              ],
+              const Text(
+                'In these periods the SD files are incomplete: use the app '
+                'data.',
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Stuck: a write did not finish within 2 s. Write errors: the '
+                'writes failed.',
+                style: textTheme.bodySmall,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Close'),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+}
+
+/// "SD card problem" notification: the last SD problem of every IMU that had
+/// one, until the stop (also after the SD saves again). It vibrates when a
+/// new problem starts.
+class _ImuSdAlert {
+  final Map<String, String> _texts = {};
+  int _problemCount = 0;
+
+  void update(Iterable<_ConnectedDeviceSession> imus) {
+    if (!Platform.isAndroid) {
+      return;
+    }
+
+    final texts = <String, String>{};
+    var problemCount = 0;
+    var ongoing = false;
+    for (final session in imus) {
+      final periods = session.sdProblems.periods;
+      if (periods.isEmpty) {
+        continue;
+      }
+      problemCount += periods.length;
+      final last = periods.last;
+      ongoing = ongoing || last.isOngoing;
+      texts[session.displayName] = periods.length == 1
+          ? last.notificationText
+          : '${last.notificationText} (${periods.length} periods)';
+    }
+    if (texts.isEmpty) {
+      clear();
+      return;
+    }
+
+    final added = problemCount > _problemCount;
+    final changed = added ||
+        texts.length != _texts.length ||
+        texts.entries.any((entry) => _texts[entry.key] != entry.value);
+    _problemCount = problemCount;
+    _texts
+      ..clear()
+      ..addAll(texts);
+    if (!changed) {
+      return;
+    }
+
+    final names = texts.keys.toList()..sort();
+    final details = [
+      for (final name in names) '$name: ${texts[name]}',
+    ].join('; ');
+    unawaited(
+      AndroidAcquisitionForegroundService.showImuSdAlert(
+        text: ongoing
+            ? '$details. Until the SD saves again, the data are only in the app.'
+            : '$details. The data of those periods are in the app.',
+        alert: added,
+      ),
+    );
+  }
+
+  void clear() {
+    if (_texts.isEmpty) {
+      return;
+    }
+    _texts.clear();
+    _problemCount = 0;
+    unawaited(AndroidAcquisitionForegroundService.clearImuSdAlert());
+  }
+}
+
 class _WearableStatusBoxes extends StatelessWidget {
   const _WearableStatusBoxes({
     required this.batteryPercent,
     required this.flushFailureRate,
+    this.sdHealth,
+    this.sdProblems,
+    this.onSdProblemsTap,
+    this.receptionMonitor,
+    this.timeAlignment,
+    this.calibrationInstruction,
+    this.magCalibrationWarning,
+    this.magnetometerWarning,
+    this.noDataThreshold,
   });
 
   final int? batteryPercent;
+
+  /// SD writes that failed in the last window, x100 (250 = 2.50%).
   final int? flushFailureRate;
+
+  /// SD card state (IMUs with the 23-byte SDS packet); null with older
+  /// firmware.
+  final WearableSdHealth? sdHealth;
+
+  /// SD problems of the acquisition (multi-device page): shown instead of
+  /// [sdHealth], also after the SD saves again.
+  final SdProblemHistory? sdProblems;
+
+  /// Opens the list of the periods of [sdProblems].
+  final VoidCallback? onSdProblemsTap;
+  final WearableReceptionMonitor? receptionMonitor;
+
+  /// Time alignment of the samples on the phone clock (null = not an IMU).
+  final ImuTimeAlignment? timeAlignment;
+
+  /// What to do with the IMU during a calibration.
+  final String? calibrationInstruction;
+
+  /// Failed magnetometer calibration (the IMU keeps its previous offset).
+  final String? magCalibrationWarning;
+
+  /// Magnetometer requested but not found by the IMU (data without it).
+  final String? magnetometerWarning;
+
+  /// Silence after which the indicator shows "No IMU data" (data watchdog).
+  final Duration? noDataThreshold;
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final batteryText =
         batteryPercent == null ? 'Battery: N/A' : 'Battery: $batteryPercent%';
-    final flushFailureRateText = flushFailureRate == null
+    final rate = flushFailureRate;
+    final flushFailureRateText = rate == null
         ? 'Flush failure rate: N/A'
-        : 'Flush failure rate: $flushFailureRate';
+        : 'Flush failure rate: ${(rate / 100).toStringAsFixed(2)}%';
+    final sd = sdHealth;
+    final problems = sdProblems;
+    final sdOngoing = problems?.ongoing;
+    final now = DateTime.now();
 
-    return Row(
+    final reception = _describeReception(
+      receptionMonitor,
+      DateTime.now(),
+      noDataThreshold: noDataThreshold,
+    );
+
+    return Column(
       children: [
-        Expanded(
-          child: _WearableStatusBox(
-            icon: Icons.battery_std,
-            text: batteryText,
+        Row(
+          children: [
+            Expanded(
+              child: _WearableStatusBox(
+                icon: Icons.battery_std,
+                text: batteryText,
+                iconColor: colorScheme.primary,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: _WearableStatusBox(
+                icon: Icons.warning_amber_rounded,
+                text: flushFailureRateText,
+                iconColor: colorScheme.tertiary,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        _WearableStatusBox(
+          icon: reception.icon,
+          text: reception.text,
+          iconColor: reception.color(colorScheme),
+        ),
+        if (timeAlignment != null) ...[
+          const SizedBox(height: 12),
+          _WearableStatusBox(
+            icon: Icons.schedule,
+            text: timeAlignment!.description,
+            iconColor: _timeAlignmentColor(timeAlignment!.state, colorScheme),
+          ),
+        ],
+        if (problems != null) ...[
+          // The SD is not saving now.
+          if (sdOngoing != null) ...[
+            const SizedBox(height: 12),
+            _WearableStatusBox(
+              icon: Icons.sd_card_alert,
+              text: '${sdOngoing.ongoingTextAt(now)}. '
+                  'Data are saved only in the app.',
+              iconColor: colorScheme.error,
+            ),
+          ],
+          // Periods already over: one box for all of them, tap for the list.
+          if (problems.periods.length > (sdOngoing == null ? 0 : 1)) ...[
+            const SizedBox(height: 12),
+            GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onSdProblemsTap,
+              child: _WearableStatusBox(
+                icon: Icons.sd_card_alert,
+                text: 'SD problems: ${problems.summaryAt(now)}. '
+                    'Tap for details.',
+                iconColor: Colors.orange.shade800,
+              ),
+            ),
+          ],
+        ] else if (sd != null && !sd.isSaving) ...[
+          const SizedBox(height: 12),
+          _WearableStatusBox(
+            icon: Icons.sd_card_alert,
+            text: '${sd.description}: data are saved only in the app',
+            iconColor: colorScheme.error,
+          ),
+        ],
+        if (calibrationInstruction != null) ...[
+          const SizedBox(height: 12),
+          _WearableStatusBox(
+            icon: Icons.screen_rotation_alt,
+            text: calibrationInstruction!,
             iconColor: colorScheme.primary,
           ),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: _WearableStatusBox(
-            icon: Icons.warning_amber_rounded,
-            text: flushFailureRateText,
-            iconColor: colorScheme.tertiary,
+        ],
+        if (magnetometerWarning != null) ...[
+          const SizedBox(height: 12),
+          _WearableStatusBox(
+            icon: Icons.explore_off,
+            text: magnetometerWarning!,
+            iconColor: colorScheme.error,
           ),
-        ),
+        ],
+        if (magCalibrationWarning != null) ...[
+          const SizedBox(height: 12),
+          _WearableStatusBox(
+            icon: Icons.explore_off,
+            text: magCalibrationWarning!,
+            iconColor: colorScheme.error,
+          ),
+        ],
       ],
     );
   }
@@ -4880,15 +6420,17 @@ class _WearableStatusBox extends StatelessWidget {
 class _MultiDeviceAcquisitionCompletedPage extends StatelessWidget {
   const _MultiDeviceAcquisitionCompletedPage({
     required this.csvLogger,
+    this.sdProblems = const [],
   });
 
   final UnifiedAcquisitionCsvLogger csvLogger;
 
+  /// IMUs whose SD did not save for some time during the acquisition.
+  final List<_ImuSdProblems> sdProblems;
+
   Future<void> _downloadData(BuildContext context) async {
     try {
-      await csvLogger.exportToDownloadsOrShare(
-        sharePositionOrigin: _shareOriginFor(context),
-      );
+      await csvLogger.exportToDownloadsOrShare();
       if (!context.mounted) {
         return;
       }
@@ -4896,9 +6438,7 @@ class _MultiDeviceAcquisitionCompletedPage extends StatelessWidget {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('CSV file saved successfully')),
       );
-    } catch (error, stackTrace) {
-      debugPrint('CSV export failed: $error');
-      debugPrintStack(stackTrace: stackTrace);
+    } catch (_) {
       if (!context.mounted) {
         return;
       }
@@ -4907,6 +6447,50 @@ class _MultiDeviceAcquisitionCompletedPage extends StatelessWidget {
         const SnackBar(content: Text('Could not save CSV file')),
       );
     }
+  }
+
+  /// SD problems of the acquisition, one line per IMU: for those periods the
+  /// SD files are incomplete and the app data are the reference. A tap opens
+  /// the list of the periods.
+  Widget _buildSdSummary(BuildContext context) {
+    final theme = Theme.of(context);
+    final now = DateTime.now();
+
+    return Material(
+      color: theme.colorScheme.errorContainer,
+      borderRadius: BorderRadius.circular(8),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () => _showSdProblemsDialog(context, sdProblems),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'SD card problems',
+                      style: theme.textTheme.titleMedium,
+                    ),
+                  ),
+                  const Icon(Icons.chevron_right),
+                ],
+              ),
+              const SizedBox(height: 8),
+              for (final imu in sdProblems)
+                Text('${imu.deviceName}: ${imu.history.summaryAt(now)}'),
+              const SizedBox(height: 8),
+              const Text(
+                'In these periods the SD files are incomplete: use the app '
+                'data. Tap for the details.',
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   void _goHome(BuildContext context) {
@@ -4940,6 +6524,10 @@ class _MultiDeviceAcquisitionCompletedPage extends StatelessWidget {
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
+                    if (sdProblems.isNotEmpty) ...[
+                      _buildSdSummary(context),
+                      const SizedBox(height: 24),
+                    ],
                     FilledButton.icon(
                       icon: const Icon(Icons.download),
                       label: const Text('Download data'),
@@ -4962,21 +6550,17 @@ class _MultiDeviceAcquisitionCompletedPage extends StatelessWidget {
   }
 }
 
+/// IMU settings of one device of the multi-device acquisition: it only
+/// collects the configuration and hands it back, nothing is sent here.
 class WearableDeviceConfigurationPage extends StatefulWidget {
   const WearableDeviceConfigurationPage({
     super.key,
-    required this.device,
-    required this.deviceName,
     this.initialConfiguration,
-    this.onConfigurationConfirmed,
-    this.onDisconnected,
+    required this.onConfigurationConfirmed,
   });
 
-  final BluetoothDevice device;
-  final String deviceName;
   final WearableDeviceConfiguration? initialConfiguration;
-  final ValueChanged<WearableDeviceConfiguration>? onConfigurationConfirmed;
-  final VoidCallback? onDisconnected;
+  final ValueChanged<WearableDeviceConfiguration> onConfigurationConfirmed;
 
   @override
   State<WearableDeviceConfigurationPage> createState() =>
@@ -4985,30 +6569,19 @@ class WearableDeviceConfigurationPage extends StatefulWidget {
 
 class _WearableDeviceConfigurationPageState
     extends State<WearableDeviceConfigurationPage> {
-  WearableConfigurationBleService? _service;
-  WearableAcquisitionCsvLogger? _csvLogger;
-  GpsLocationService? _gpsLocationService;
-
   static const List<int> _odrValues = [12, 26, 52, 104, 208, 416];
   static const List<int> _accGValues = [2, 4, 8, 16];
   static const List<int> _gyrDPSValues = [125, 250, 500, 1000, 2000];
+  static const int _maxMagnetometerOdr = 104;
 
   int odr = 104;
   int mag = 0;
   int accG = 8;
   int gyrDPS = 500;
+  bool accEnabled = true;
+  bool gyrEnabled = true;
   bool calibrationEnabled = false;
-  bool _isSendingConfig = false;
-  bool _configurationSequenceStarted = false;
-  bool _wearableAcquisitionStopped = false;
-  bool _isDisposing = false;
-  bool _disconnectionNotified = false;
-  String? _backgroundStatusMessage;
-  StreamSubscription<WearableAgmReceivedBatch>? _agmBatchesSubscription;
-
-  bool get _isConfigurationOnly {
-    return widget.onConfigurationConfirmed != null;
-  }
+  bool magCalibrationEnabled = false;
 
   @override
   void initState() {
@@ -5019,67 +6592,68 @@ class _WearableDeviceConfigurationPageState
       mag = initialConfiguration.mag;
       accG = initialConfiguration.accG;
       gyrDPS = initialConfiguration.gyrDPS;
+      accEnabled = initialConfiguration.accEnabled;
+      gyrEnabled = initialConfiguration.gyrEnabled;
       calibrationEnabled = initialConfiguration.calibrationEnabled;
-    }
-
-    if (_isConfigurationOnly) {
-      return;
-    }
-
-    final service = WearableConfigurationBleService(
-      widget.device,
-      onStateChanged: () {
-        if (!mounted || _isDisposing) {
-          return;
-        }
-
-        setState(() {});
-      },
-    );
-    _service = service;
-    _csvLogger = WearableAcquisitionCsvLogger();
-    _gpsLocationService = GpsLocationService();
-    unawaited(service.initialize());
-  }
-
-  @override
-  void dispose() {
-    if (!_isConfigurationOnly) {
-      _isDisposing = true;
-      if (!_configurationSequenceStarted || _wearableAcquisitionStopped) {
-        _notifyDisconnected();
-        unawaited(_cleanupAndDisconnect());
-      }
-    }
-    super.dispose();
-  }
-
-  void _notifyDisconnected() {
-    if (_disconnectionNotified) {
-      return;
-    }
-
-    _disconnectionNotified = true;
-    widget.onDisconnected?.call();
-  }
-
-  Future<void> _cleanupAndDisconnect() async {
-    await _stopWearableCsvLogging();
-    await _service?.dispose();
-
-    try {
-      await widget.device.disconnect();
-    } catch (_) {
-      // The device may already be disconnected when the route is disposed.
-    } finally {
-      _notifyDisconnected();
+      magCalibrationEnabled = initialConfiguration.magCalibrationEnabled &&
+          initialConfiguration.mag == 1;
     }
   }
 
   void _setMagnetometer(bool enabled) {
     setState(() {
       mag = enabled ? 1 : 0;
+      if (!enabled) {
+        magCalibrationEnabled = false;
+      }
     });
+  }
+
+  void _setMagCalibration(bool enabled) {
+    setState(() {
+      magCalibrationEnabled = enabled;
+    });
+  }
+
+  void _setAccelerometer(bool enabled) {
+    setState(() {
+      accEnabled = enabled;
+    });
+  }
+
+  void _setGyroscope(bool enabled) {
+    setState(() {
+      gyrEnabled = enabled;
+    });
+  }
+
+  void _setOdr(int value) {
+    setState(() {
+      odr = value;
+      // The magnetometer goes through the LSM6DSO sensor hub: max 104 Hz.
+      if (!_magnetometerAllowed) {
+        mag = 0;
+        magCalibrationEnabled = false;
+      }
+    });
+  }
+
+  bool get _magnetometerAllowed => odr <= _maxMagnetometerOdr;
+
+  /// At least one sensor must be on.
+  bool get _hasEnabledSensor => accEnabled || gyrEnabled || mag == 1;
+
+  WearableDeviceConfiguration get _currentConfiguration {
+    return WearableDeviceConfiguration(
+      odr: odr,
+      mag: mag,
+      accG: accG,
+      gyrDPS: gyrDPS,
+      calibrationEnabled: calibrationEnabled,
+      accEnabled: accEnabled,
+      gyrEnabled: gyrEnabled,
+      magCalibrationEnabled: magCalibrationEnabled && mag == 1,
+    );
   }
 
   void _setCalibration(bool enabled) {
@@ -5088,185 +6662,16 @@ class _WearableDeviceConfigurationPageState
     });
   }
 
-  Future<void> _startConfigurationSequenceAndOpenLog() async {
-    final service = _service;
-    final csvLogger = _csvLogger;
-    if (service == null ||
-        csvLogger == null ||
-        !service.isReadyToContinue ||
-        _isSendingConfig ||
-        _configurationSequenceStarted) {
-      return;
-    }
-
-    setState(() {
-      _isSendingConfig = true;
-      _configurationSequenceStarted = true;
-    });
-
-    try {
-      await _startWearableCsvLogging();
-      await service.startConfigurationSequence(
-        odr: odr,
-        mag: mag,
-        accG: accG,
-        gyrDPS: gyrDPS,
-        calibrationEnabled: calibrationEnabled,
-      );
-      await _activateAndroidBackgroundSupport();
-      if (!mounted) {
-        return;
-      }
-
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => WearableBleCommunicationLogPage(
-            service: service,
-            csvLogger: csvLogger,
-            deviceName: widget.deviceName,
-            stopWearableCsvLogging: _stopWearableCsvLogging,
-            onAcquisitionStopped: _handleWearableAcquisitionStopped,
-            backgroundStatusMessage: _backgroundStatusMessage,
-          ),
-        ),
-      );
-    } catch (error) {
-      await _stopWearableCsvLogging();
-      await AndroidAcquisitionForegroundService.clearBleDisconnectionAlert();
-      await AndroidAcquisitionForegroundService.stop();
-      _configurationSequenceStarted = false;
-      if (!mounted) {
-        return;
-      }
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not start acquisition: $error')),
-      );
-      setState(() {});
-    } finally {
-      if (mounted) {
-        setState(() {
-          _isSendingConfig = false;
-        });
-      }
-    }
-  }
-
-  Future<void> _activateAndroidBackgroundSupport() async {
-    if (Platform.isAndroid) {
-      final notificationStatus = await Permission.notification.request();
-      if (!notificationStatus.isGranted) {
-        _backgroundStatusMessage = _mergeStatusMessage(
-          _backgroundStatusMessage,
-          'Android background acquisition may be unreliable without the persistent notification.',
-        );
-      }
-
-      try {
-        await AndroidAcquisitionForegroundService.start();
-      } catch (error) {
-        _backgroundStatusMessage = _mergeStatusMessage(
-          _backgroundStatusMessage,
-          'Android background acquisition may be unreliable: $error',
-        );
-      }
-    }
-
-    // Platform-independent: see UIBackgroundModes bluetooth-central on iOS.
-    await _ActiveAcquisitionRuntime.markActive();
-    await AcquisitionRecoveryStore.saveActive(
-      acquisitionType: KnownDeviceType.respiratoryMonitor.name,
-      deviceNames: [widget.deviceName],
-      deviceTypes: [KnownDeviceType.respiratoryMonitor.name],
-      configurationSummaries: [
-        _summarizeWearableConfiguration(
-          WearableDeviceConfiguration(
-            odr: odr,
-            mag: mag,
-            accG: accG,
-            gyrDPS: gyrDPS,
-            calibrationEnabled: calibrationEnabled,
-          ),
-        ),
-      ],
-      startedAt: DateTime.now(),
-      logicalRoute: 'acquisition',
-      status: 'running',
-      csvFileName: _csvLogger?.fileName,
-      csvFilePath: _csvLogger?.file?.path,
-    );
-  }
-
   void _confirmConfiguration() {
-    widget.onConfigurationConfirmed?.call(
-      WearableDeviceConfiguration(
-        odr: odr,
-        mag: mag,
-        accG: accG,
-        gyrDPS: gyrDPS,
-        calibrationEnabled: calibrationEnabled,
-      ),
-    );
-    Navigator.of(context).pop();
-  }
-
-  void _handleWearableAcquisitionStopped() {
-    _wearableAcquisitionStopped = true;
-    _notifyDisconnected();
-  }
-
-  Future<void> _startWearableCsvLogging() async {
-    final csvLogger = _csvLogger;
-    final gpsLocationService = _gpsLocationService;
-    final service = _service;
-    if (csvLogger == null || gpsLocationService == null || service == null) {
+    if (!_hasEnabledSensor) {
       return;
     }
-
-    await csvLogger.start();
-    await gpsLocationService.start();
-    final gpsStatusMessage = gpsLocationService.statusMessage;
-    if (gpsStatusMessage != null) {
-      _backgroundStatusMessage = _mergeStatusMessage(
-        _backgroundStatusMessage,
-        gpsStatusMessage,
-      );
-    }
-    await _agmBatchesSubscription?.cancel();
-    _agmBatchesSubscription = service.agmBatchesStream.listen((event) {
-      final gpsCoordinates = gpsLocationService.currentCoordinates;
-      unawaited(
-        csvLogger.appendAgmBatch(
-          receivedAt: event.receivedAt,
-          deviceName: widget.deviceName,
-          gpsCoordinates: gpsCoordinates,
-          samples: event.samples,
-        ),
-      );
-    });
-  }
-
-  Future<void> _stopWearableCsvLogging() async {
-    await _agmBatchesSubscription?.cancel();
-    _agmBatchesSubscription = null;
-    await _gpsLocationService?.stop();
-    await _csvLogger?.stop();
+    widget.onConfigurationConfirmed(_currentConfiguration);
+    Navigator.of(context).pop();
   }
 
   @override
   Widget build(BuildContext context) {
-    final service = _service;
-    final canContinue = _isConfigurationOnly ||
-        (service != null &&
-            service.isReadyToContinue &&
-            !_isSendingConfig &&
-            !_configurationSequenceStarted);
-    final buttonText = _isConfigurationOnly
-        ? 'Confirm Configuration'
-        : _isSendingConfig
-            ? 'Sending...'
-            : 'Continue';
-
     return Scaffold(
       appBar: AppBar(
         title: const Text('Device Configuration'),
@@ -5281,31 +6686,73 @@ class _WearableDeviceConfigurationPageState
                   label: 'Output Data Rate (Hz)',
                   value: odr,
                   values: _odrValues,
-                  onChanged: (value) {
-                    setState(() {
-                      odr = value;
-                    });
-                  },
+                  onChanged: _setOdr,
                 ),
                 const SizedBox(height: 12),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('Magnetometer'),
-                  value: mag == 1,
-                  onChanged: _setMagnetometer,
+                  title: const Text('Accelerometer'),
+                  value: accEnabled,
+                  onChanged: _setAccelerometer,
                 ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Gyroscope'),
+                  value: gyrEnabled,
+                  onChanged: _setGyroscope,
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Magnetometer'),
+                  subtitle: _magnetometerAllowed
+                      ? null
+                      : const Text(
+                          'Available only up to $_maxMagnetometerOdr Hz',
+                        ),
+                  value: mag == 1,
+                  onChanged: _magnetometerAllowed ? _setMagnetometer : null,
+                ),
+                if (!_hasEnabledSensor)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(
+                      'Turn on at least one sensor.',
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
+                      ),
+                    ),
+                  ),
                 const SizedBox(height: 12),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('Calibration'),
+                  subtitle: const Text(
+                    'Accelerometer and gyroscope: keep the IMU still, flat '
+                    'and face up.',
+                  ),
                   value: calibrationEnabled,
                   onChanged: _setCalibration,
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Magnetometer calibration'),
+                  subtitle: Text(
+                    mag == 1
+                        ? 'Rotate the IMU slowly in all directions for '
+                            '${WearableMagCalibrationResult.duration.inSeconds} '
+                            's. The result stays saved in the IMU: needed '
+                            'only once in a while.'
+                        : 'Turn on the magnetometer first.',
+                  ),
+                  value: magCalibrationEnabled && mag == 1,
+                  onChanged: mag == 1 ? _setMagCalibration : null,
                 ),
                 const SizedBox(height: 12),
                 _buildDropdownSetting(
                   label: 'Accelerometer Full Scale Range (g)',
                   value: accG,
                   values: _accGValues,
+                  enabled: accEnabled,
                   onChanged: (value) {
                     setState(() {
                       accG = value;
@@ -5317,6 +6764,7 @@ class _WearableDeviceConfigurationPageState
                   label: 'Gyroscope Full Scale Range (dps)',
                   value: gyrDPS,
                   values: _gyrDPSValues,
+                  enabled: gyrEnabled,
                   onChanged: (value) {
                     setState(() {
                       gyrDPS = value;
@@ -5332,12 +6780,8 @@ class _WearableDeviceConfigurationPageState
               width: double.infinity,
               height: 52,
               child: FilledButton(
-                onPressed: canContinue
-                    ? _isConfigurationOnly
-                        ? _confirmConfiguration
-                        : _startConfigurationSequenceAndOpenLog
-                    : null,
-                child: Text(buttonText),
+                onPressed: _hasEnabledSensor ? _confirmConfiguration : null,
+                child: const Text('Confirm Configuration'),
               ),
             ),
           ),
@@ -5351,6 +6795,7 @@ class _WearableDeviceConfigurationPageState
     required int value,
     required List<int> values,
     required ValueChanged<int> onChanged,
+    bool enabled = true,
   }) {
     return DropdownButtonFormField<int>(
       initialValue: value,
@@ -5365,755 +6810,17 @@ class _WearableDeviceConfigurationPageState
             child: Text(option.toString()),
           ),
       ],
-      onChanged: (selectedValue) {
-        if (selectedValue == null) {
-          return;
-        }
+      // null disables the field (sensor turned off).
+      onChanged: enabled
+          ? (selectedValue) {
+              if (selectedValue == null) {
+                return;
+              }
 
-        onChanged(selectedValue);
-      },
+              onChanged(selectedValue);
+            }
+          : null,
     );
-  }
-}
-
-class WearableBleCommunicationLogPage extends StatefulWidget {
-  const WearableBleCommunicationLogPage({
-    super.key,
-    required this.service,
-    required this.csvLogger,
-    required this.deviceName,
-    required this.stopWearableCsvLogging,
-    required this.onAcquisitionStopped,
-    this.backgroundStatusMessage,
-  });
-
-  final WearableConfigurationBleService service;
-  final WearableAcquisitionCsvLogger csvLogger;
-  final String deviceName;
-  final Future<void> Function() stopWearableCsvLogging;
-  final VoidCallback onAcquisitionStopped;
-  final String? backgroundStatusMessage;
-
-  @override
-  State<WearableBleCommunicationLogPage> createState() =>
-      _WearableBleCommunicationLogPageState();
-}
-
-class _WearableBleCommunicationLogPageState
-    extends State<WearableBleCommunicationLogPage> with WidgetsBindingObserver {
-  static const Duration _visibleChartWindow = Duration(seconds: 2);
-  static const Duration _uiRefreshInterval = Duration(milliseconds: 500);
-
-  final Map<_WearableMetric, _WearableMetricSeries> _metricSeries = {
-    for (final definition in _wearableMetricDefinitions)
-      definition.metric: _WearableMetricSeries(),
-  };
-
-  StreamSubscription<WearableAgmReceivedBatch>? _agmBatchesSubscription;
-  StreamSubscription<WearableSdsReceivedStatus>? _sdsStatusSubscription;
-  StreamSubscription<BluetoothConnectionState>? _connectionSubscription;
-  final Set<String> _dismissedBleAlertKeys = {};
-  final ValueNotifier<int> _bleAlertRevision = ValueNotifier<int>(0);
-  Timer? _uiRefreshTimer;
-  Timer? _bleAlertBeepTimer;
-  BuildContext? _bleAlertDialogContext;
-  DateTime? _lastUiRefreshAt;
-  DateTime? _latestSampleReceivedAt;
-  int? _latestBatteryPercent;
-  int? _latestFlushFailureRate;
-  bool _bleDisconnectedDuringAcquisition = false;
-  bool _bleAlertDialogOpen = false;
-  int _bleDisconnectionAlertVersion = 0;
-  _BleReconnectStatus _bleReconnectStatus = _BleReconnectStatus.disconnected;
-  String? _bleReconnectFailureMessage;
-  late final _BleAutoReconnectCoordinator _bleAutoReconnectCoordinator;
-  bool _isStoppingAcquisition = false;
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    _bleAutoReconnectCoordinator = _BleAutoReconnectCoordinator(
-      runAutomaticCycle: _runWearableAutomaticBleReconnectCycle,
-      hasPendingWork: _hasWearableAutomaticBleReconnectWork,
-      canContinue: _canContinueWearableAutomaticBleReconnect,
-      onStateChanged: _handleWearableAutoReconnectStateChanged,
-    );
-    _agmBatchesSubscription = widget.service.agmBatchesStream.listen(
-      _handleAgmBatch,
-    );
-    _sdsStatusSubscription = widget.service.sdsStatusStream.listen(
-      _handleSdsStatus,
-    );
-    _attachWearableConnectionListener();
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    unawaited(_agmBatchesSubscription?.cancel());
-    unawaited(_sdsStatusSubscription?.cancel());
-    unawaited(_connectionSubscription?.cancel());
-    _uiRefreshTimer?.cancel();
-    _bleAutoReconnectCoordinator.cancel(notify: false);
-    _stopWearableBleAlertAlarm();
-    _bleAlertRevision.dispose();
-    super.dispose();
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _syncWearableBleDisconnectionAlertDialog();
-      });
-      return;
-    }
-
-    _stopWearableBleAlertAlarm();
-  }
-
-  void _attachWearableConnectionListener() {
-    unawaited(_connectionSubscription?.cancel());
-    _connectionSubscription = widget.service.connectionState.listen((state) {
-      if (_isStoppingAcquisition ||
-          widget.service.isStopping ||
-          widget.service.isStopped ||
-          state != BluetoothConnectionState.disconnected) {
-        return;
-      }
-
-      _markWearableBleDisconnected();
-    });
-  }
-
-  void _handleAgmBatch(WearableAgmReceivedBatch event) {
-    final sample = event.firstSample;
-    _latestSampleReceivedAt = event.receivedAt;
-
-    final cutoff = event.receivedAt.subtract(_visibleChartWindow);
-    for (final definition in _wearableMetricDefinitions) {
-      final series = _metricSeries[definition.metric];
-      if (series == null) {
-        continue;
-      }
-
-      series
-        ..addSample(
-          receivedAt: event.receivedAt,
-          value: _valueForMetric(definition.metric, sample),
-        )
-        ..pruneBefore(cutoff);
-    }
-
-    _requestThrottledUiRefresh();
-  }
-
-  void _handleSdsStatus(WearableSdsReceivedStatus event) {
-    _latestBatteryPercent = event.batteryPercent;
-    _latestFlushFailureRate = event.flushFailureRate;
-    _requestThrottledUiRefresh();
-  }
-
-  void _markWearableBleDisconnected() {
-    if (_isStoppingAcquisition || widget.service.isStopping) {
-      return;
-    }
-
-    if (_bleDisconnectedDuringAcquisition &&
-        _bleReconnectStatus != _BleReconnectStatus.reconnected) {
-      return;
-    }
-
-    if (mounted) {
-      setState(() {
-        _bleDisconnectedDuringAcquisition = true;
-        _bleDisconnectionAlertVersion += 1;
-        _bleReconnectStatus = _BleReconnectStatus.disconnected;
-        _bleReconnectFailureMessage = null;
-      });
-    } else {
-      _bleDisconnectedDuringAcquisition = true;
-      _bleDisconnectionAlertVersion += 1;
-      _bleReconnectStatus = _BleReconnectStatus.disconnected;
-      _bleReconnectFailureMessage = null;
-    }
-    _notifyWearableBleAlertChanged();
-
-    unawaited(
-      DisconnectionNotifications.showDisconnected(
-        widget.deviceName,
-        appInForeground: _ActiveAcquisitionRuntime.isForegroundVisible,
-      ),
-    );
-    unawaited(
-      AndroidAcquisitionForegroundService.showBleDisconnectionAlert(
-        widget.deviceName,
-      ),
-    );
-    _bleAutoReconnectCoordinator.start();
-
-    if (!_ActiveAcquisitionRuntime.isForegroundVisible) {
-      return;
-    }
-
-    _syncWearableBleDisconnectionAlertDialog();
-  }
-
-  Future<void> _reconnectWearableAfterDisconnection() async {
-    if (!_canAttemptWearableBleReconnect()) {
-      return;
-    }
-
-    await _bleAutoReconnectCoordinator.requestImmediate(
-      operation: _runWearableBleReconnectAttempt,
-    );
-  }
-
-  Future<void> _runWearableAutomaticBleReconnectCycle() async {
-    if (!_canAttemptWearableBleReconnect()) {
-      return;
-    }
-
-    await _runWearableBleReconnectAttempt();
-  }
-
-  Future<void> _runWearableBleReconnectAttempt() async {
-    if (!_canAttemptWearableBleReconnect()) {
-      return;
-    }
-
-    setState(() {
-      _bleReconnectStatus = _BleReconnectStatus.reconnecting;
-      _bleReconnectFailureMessage = null;
-    });
-    _notifyWearableBleAlertChanged();
-
-    try {
-      final currentDevice = widget.service.device;
-      final reconnectedDevice = await _BleReconnectHelper.reconnect(
-        currentDevice: currentDevice,
-        deviceId: currentDevice.remoteId.toString(),
-        deviceName: widget.deviceName,
-        // Static BLE address: never fall back to a unit with the same name.
-        allowNameFallback: false,
-      );
-      if (!_canContinueWearableAutomaticBleReconnect()) {
-        return;
-      }
-      await widget.service.resumeNotificationsAfterReconnect(
-        reconnectedDevice: reconnectedDevice,
-      );
-      _attachWearableConnectionListener();
-
-      if (!_canContinueWearableAutomaticBleReconnect()) {
-        return;
-      }
-
-      setState(() {
-        _bleDisconnectedDuringAcquisition = false;
-        _bleReconnectStatus = _BleReconnectStatus.reconnected;
-        _bleReconnectFailureMessage = null;
-      });
-      _notifyWearableBleAlertChanged();
-      unawaited(AndroidAcquisitionForegroundService.clearBleDisconnectionAlert());
-      _closeWearableBleAlertDialog(dismissCurrentDevice: false);
-    } catch (_) {
-      try {
-        await widget.service.device.disconnect();
-      } catch (_) {}
-
-      if (!_canContinueWearableAutomaticBleReconnect()) {
-        return;
-      }
-
-      setState(() {
-        _bleDisconnectedDuringAcquisition = true;
-        _bleReconnectStatus = _BleReconnectStatus.failed;
-        _bleReconnectFailureMessage =
-            'Could not reconnect to ${widget.deviceName}. Move closer and try again.';
-      });
-      _notifyWearableBleAlertChanged();
-    }
-  }
-
-  bool _hasWearableAutomaticBleReconnectWork() {
-    return _bleDisconnectedDuringAcquisition &&
-        !_dismissedBleAlertKeys.contains(_wearableBleAlertKey);
-  }
-
-  bool _canContinueWearableAutomaticBleReconnect() {
-    return mounted &&
-        !_isStoppingAcquisition &&
-        !widget.service.isStopping &&
-        !widget.service.isStopped;
-  }
-
-  bool _canAttemptWearableBleReconnect() {
-    return _canContinueWearableAutomaticBleReconnect() &&
-        _bleDisconnectedDuringAcquisition &&
-        !_dismissedBleAlertKeys.contains(_wearableBleAlertKey) &&
-        _bleReconnectStatus != _BleReconnectStatus.reconnecting &&
-        _bleReconnectStatus != _BleReconnectStatus.reconnected;
-  }
-
-  void _handleWearableAutoReconnectStateChanged() {
-    _notifyWearableBleAlertChanged();
-    _runOutsideBuildPhase(() {
-      if (mounted) {
-        setState(() {});
-      }
-    });
-  }
-
-  void _syncWearableBleDisconnectionAlertDialog() {
-    if (!mounted) {
-      return;
-    }
-
-    if (_bleAlertDialogOpen) {
-      if (!_bleDisconnectedDuringAcquisition) {
-        _closeWearableBleAlertDialog(dismissCurrentDevice: false);
-      }
-      return;
-    }
-
-    if (!_ActiveAcquisitionRuntime.isForegroundVisible ||
-        !_bleDisconnectedDuringAcquisition ||
-        _dismissedBleAlertKeys.contains(_wearableBleAlertKey)) {
-      return;
-    }
-
-    _showWearableBleAlertDialog();
-  }
-
-  void _showWearableBleAlertDialog() {
-    if (_bleAlertDialogOpen || !mounted) {
-      return;
-    }
-
-    _bleAlertDialogOpen = true;
-    _startWearableBleAlertAlarm();
-    unawaited(
-      showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (dialogContext) {
-          _bleAlertDialogContext = dialogContext;
-          return ValueListenableBuilder<int>(
-            valueListenable: _bleAlertRevision,
-            builder: (_, _, _) {
-              return _BleDisconnectionAlertDialog(
-                items: [_wearableBleAlertItem],
-                onClose: () {
-                  _closeWearableBleAlertDialog(dismissCurrentDevice: true);
-                },
-              );
-            },
-          );
-        },
-      ).whenComplete(() {
-        _bleAlertDialogOpen = false;
-        _bleAlertDialogContext = null;
-        _stopWearableBleAlertAlarm();
-        if (mounted) {
-          setState(() {});
-        }
-      }),
-    );
-  }
-
-  _BleDisconnectionAlertItem get _wearableBleAlertItem {
-    return _BleDisconnectionAlertItem(
-      id: widget.service.device.remoteId.toString(),
-      deviceName: widget.deviceName,
-      status: _bleReconnectStatus,
-      reconnectEnabled: !_bleAutoReconnectCoordinator.isOperationInProgress &&
-          !_isStoppingAcquisition &&
-          !widget.service.isStopping &&
-          !widget.service.isStopped,
-      failureMessage: _bleReconnectFailureMessage,
-      onReconnect: () {
-        unawaited(_reconnectWearableAfterDisconnection());
-      },
-    );
-  }
-
-  void _closeWearableBleAlertDialog({required bool dismissCurrentDevice}) {
-    if (dismissCurrentDevice && _bleDisconnectedDuringAcquisition) {
-      _dismissedBleAlertKeys.add(_wearableBleAlertKey);
-      _bleAutoReconnectCoordinator.cancel();
-    }
-
-    _stopWearableBleAlertAlarm();
-    final dialogContext = _bleAlertDialogContext;
-    _bleAlertDialogContext = null;
-    if (dialogContext != null) {
-      Navigator.of(dialogContext).pop();
-    }
-  }
-
-  void _startWearableBleAlertAlarm() {
-    _stopWearableBleAlertAlarm();
-    _playWearableBleAlertCue();
-    if (!Platform.isAndroid) {
-      // iOS: un solo avviso per disconnessione, niente ripetizione.
-      return;
-    }
-
-    _bleAlertBeepTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-      _playWearableBleAlertCue();
-    });
-  }
-
-  void _stopWearableBleAlertAlarm() {
-    _bleAlertBeepTimer?.cancel();
-    _bleAlertBeepTimer = null;
-  }
-
-  void _playWearableBleAlertCue() {
-    if (Platform.isAndroid) {
-      unawaited(
-        AndroidAcquisitionForegroundService.playBleDisconnectionAlarmCue(),
-      );
-    }
-
-    unawaited(SystemSound.play(SystemSoundType.alert).catchError((_) {}));
-    unawaited(HapticFeedback.vibrate().catchError((_) {}));
-  }
-
-  void _notifyWearableBleAlertChanged() {
-    _bleAlertRevision.value += 1;
-  }
-
-  String get _wearableBleAlertKey {
-    return '${widget.service.device.remoteId}:$_bleDisconnectionAlertVersion';
-  }
-
-  double _valueForMetric(
-    _WearableMetric metric,
-    WearableAgmSample sample,
-  ) {
-    return switch (metric) {
-      _WearableMetric.accelerometerX => sample.accX,
-      _WearableMetric.accelerometerY => sample.accY,
-      _WearableMetric.accelerometerZ => sample.accZ,
-      _WearableMetric.accelerometerMagnitude => math.sqrt(
-          (sample.accX * sample.accX) +
-              (sample.accY * sample.accY) +
-              (sample.accZ * sample.accZ),
-        ),
-      _WearableMetric.gyroscopeX => sample.gyrX,
-      _WearableMetric.gyroscopeY => sample.gyrY,
-      _WearableMetric.gyroscopeZ => sample.gyrZ,
-    };
-  }
-
-  void _requestThrottledUiRefresh() {
-    if (!mounted) {
-      return;
-    }
-
-    final now = DateTime.now();
-    final lastRefresh = _lastUiRefreshAt;
-    if (lastRefresh == null ||
-        now.difference(lastRefresh) >= _uiRefreshInterval) {
-      _lastUiRefreshAt = now;
-      setState(() {});
-      return;
-    }
-
-    if (_uiRefreshTimer != null) {
-      return;
-    }
-
-    final remaining = _uiRefreshInterval - now.difference(lastRefresh);
-    _uiRefreshTimer = Timer(remaining, () {
-      _uiRefreshTimer = null;
-      if (!mounted) {
-        return;
-      }
-
-      _lastUiRefreshAt = DateTime.now();
-      setState(() {});
-    });
-  }
-
-  Future<void> _stopAcquisition() async {
-    if (_isStoppingAcquisition || widget.service.isStopping) {
-      return;
-    }
-
-    _bleAutoReconnectCoordinator.cancel();
-    setState(() {
-      _isStoppingAcquisition = true;
-    });
-
-    try {
-      await widget.service.stopAcquisition();
-      var csvFinalizeFailed = false;
-      try {
-        await widget.stopWearableCsvLogging();
-        await AndroidAcquisitionForegroundService.clearBleDisconnectionAlert();
-        await AndroidAcquisitionForegroundService.stop();
-        await AcquisitionRecoveryStore.clear();
-        await _ActiveAcquisitionRuntime.markInactive();
-      } catch (_) {
-        csvFinalizeFailed = true;
-      }
-      widget.onAcquisitionStopped();
-
-      if (!mounted) {
-        return;
-      }
-
-      if (csvFinalizeFailed) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not finalize CSV file')),
-        );
-      }
-      unawaited(
-        Navigator.of(context).pushReplacement(
-          MaterialPageRoute<void>(
-            builder: (_) => WearableAcquisitionCompletedPage(
-              csvLogger: widget.csvLogger,
-            ),
-          ),
-        ),
-      );
-    } catch (_) {
-      if (!mounted) {
-        return;
-      }
-
-      setState(() {
-        _isStoppingAcquisition = false;
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not stop acquisition')),
-      );
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return PopScope(
-      canPop: false,
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text('Acquisition in progress...'),
-          automaticallyImplyLeading: false,
-        ),
-        body: Column(
-          children: [
-            if (_bleDisconnectedDuringAcquisition)
-              _buildWearableBleDisconnectedBanner(),
-            Expanded(
-              child: _buildWearableDashboard(),
-            ),
-            _buildBackgroundStatus(),
-            _buildStopAcquisitionButton(),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildWearableBleDisconnectedBanner() {
-    final colorScheme = Theme.of(context).colorScheme;
-    final message = _bleReconnectFailureMessage ?? _bleReconnectStatus.label;
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: colorScheme.errorContainer,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Row(
-            children: [
-              Icon(
-                Icons.warning_amber_rounded,
-                color: colorScheme.onErrorContainer,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  message,
-                  style: TextStyle(color: colorScheme.onErrorContainer),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildWearableDashboard() {
-    return ListView.separated(
-      padding: const EdgeInsets.all(16),
-      itemCount: _wearableMetricDefinitions.length + 1,
-      separatorBuilder: (_, _) => const SizedBox(height: 12),
-      itemBuilder: (context, index) {
-        if (index == 0) {
-          return _buildStatusBoxes(context);
-        }
-
-        final definition = _wearableMetricDefinitions[index - 1];
-        return _WearableMetricChartCard(
-          definition: definition,
-          series: _metricSeries[definition.metric]!,
-          windowEnd: _latestSampleReceivedAt,
-          windowDuration: _visibleChartWindow,
-          formatTime: _formatChartTime,
-        );
-      },
-    );
-  }
-
-  Widget _buildStatusBoxes(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
-    final batteryText = _latestBatteryPercent == null
-        ? 'Battery: N/A'
-        : 'Battery: $_latestBatteryPercent%';
-    final flushFailureRateText = _latestFlushFailureRate == null
-        ? 'Flush failure rate: N/A'
-        : 'Flush failure rate: $_latestFlushFailureRate';
-
-    return Row(
-      children: [
-        Expanded(
-          child: _buildStatusBox(
-            context: context,
-            icon: Icons.battery_std,
-            text: batteryText,
-            iconColor: colorScheme.primary,
-          ),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: _buildStatusBox(
-            context: context,
-            icon: Icons.warning_amber_rounded,
-            text: flushFailureRateText,
-            iconColor: colorScheme.tertiary,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildStatusBox({
-    required BuildContext context,
-    required IconData icon,
-    required String text,
-    required Color iconColor,
-  }) {
-    final theme = Theme.of(context);
-    final colorScheme = theme.colorScheme;
-
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.65),
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: colorScheme.outlineVariant),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-        child: Row(
-          children: [
-            Icon(
-              icon,
-              color: iconColor,
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                text,
-                style: theme.textTheme.titleSmall?.copyWith(
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildBackgroundStatus() {
-    if (!Platform.isAndroid) {
-      return const SizedBox.shrink();
-    }
-
-    final warning = widget.backgroundStatusMessage;
-    final colorScheme = Theme.of(context).colorScheme;
-    final backgroundColor = warning == null
-        ? Colors.green.shade50
-        : colorScheme.errorContainer;
-    final foregroundColor = warning == null
-        ? Colors.green.shade900
-        : colorScheme.onErrorContainer;
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: backgroundColor,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          child: Row(
-            children: [
-              Icon(
-                warning == null
-                    ? Icons.notifications_active
-                    : Icons.warning_amber_rounded,
-                size: 18,
-                color: foregroundColor,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  warning ?? 'Background acquisition active',
-                  style: TextStyle(color: foregroundColor),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildStopAcquisitionButton() {
-    final isStopping = _isStoppingAcquisition || widget.service.isStopping;
-
-    return SafeArea(
-      top: false,
-      bottom: true,
-      minimum: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-      child: SizedBox(
-        width: double.infinity,
-        height: 48,
-        child: FilledButton(
-          onPressed: isStopping ? null : _stopAcquisition,
-          child: Text(isStopping ? 'Stopping...' : 'Stop acquisition'),
-        ),
-      ),
-    );
-  }
-
-  String _formatChartTime(DateTime value) {
-    final local = value.toLocal();
-    final hour = local.hour.toString().padLeft(2, '0');
-    final minute = local.minute.toString().padLeft(2, '0');
-    final second = local.second.toString().padLeft(2, '0');
-    return '$hour:$minute:$second';
   }
 }
 
@@ -6125,6 +6832,132 @@ enum _WearableMetric {
   gyroscopeX,
   gyroscopeY,
   gyroscopeZ,
+  magnetometerX,
+  magnetometerY,
+  magnetometerZ,
+}
+
+/// Sensor ([WearableSensorMask] bit) a chart needs.
+int _wearableMetricSensor(_WearableMetric metric) {
+  return switch (metric) {
+    _WearableMetric.accelerometerX ||
+    _WearableMetric.accelerometerY ||
+    _WearableMetric.accelerometerZ ||
+    _WearableMetric.accelerometerMagnitude =>
+      WearableSensorMask.accelerometer,
+    _WearableMetric.gyroscopeX ||
+    _WearableMetric.gyroscopeY ||
+    _WearableMetric.gyroscopeZ =>
+      WearableSensorMask.gyroscope,
+    _WearableMetric.magnetometerX ||
+    _WearableMetric.magnetometerY ||
+    _WearableMetric.magnetometerZ =>
+      WearableSensorMask.magnetometer,
+  };
+}
+
+/// True if the sample carries the sensor of this chart (absent sensors are
+/// sent as 0 and must not be plotted).
+bool _wearableMetricInSample(_WearableMetric metric, WearableAgmSample sample) {
+  return (sample.sensorMask & _wearableMetricSensor(metric)) != 0;
+}
+
+/// Charts to show for the sensors requested in the configuration (null =
+/// unknown: accelerometer and gyroscope, as before).
+List<_WearableMetricDefinition> _wearableMetricDefinitionsFor(int? sensorMask) {
+  final mask = sensorMask ?? WearableSensorMask.accelerometerGyroscope;
+  return [
+    for (final definition in _wearableMetricDefinitions)
+      if ((mask & _wearableMetricSensor(definition.metric)) != 0) definition,
+  ];
+}
+
+enum _ReceptionLevel { good, warning, bad, unknown }
+
+/// Text, icon and color of the "samples received" indicator.
+class _ReceptionDescription {
+  const _ReceptionDescription(this.text, this.level);
+
+  final String text;
+  final _ReceptionLevel level;
+
+  IconData get icon {
+    return switch (level) {
+      _ReceptionLevel.good => Icons.check_circle,
+      _ReceptionLevel.warning => Icons.error_outline,
+      _ReceptionLevel.bad => Icons.cancel,
+      _ReceptionLevel.unknown => Icons.help_outline,
+    };
+  }
+
+  Color color(ColorScheme colorScheme) {
+    return switch (level) {
+      _ReceptionLevel.good => Colors.green.shade600,
+      _ReceptionLevel.warning => Colors.orange.shade700,
+      _ReceptionLevel.bad => colorScheme.error,
+      _ReceptionLevel.unknown => colorScheme.outline,
+    };
+  }
+}
+
+/// Icon color of the time-alignment indicator.
+Color _timeAlignmentColor(
+  ImuTimeAlignmentState state,
+  ColorScheme colorScheme,
+) {
+  return switch (state) {
+    ImuTimeAlignmentState.waiting => colorScheme.outline,
+    ImuTimeAlignmentState.aligning => colorScheme.primary,
+    ImuTimeAlignmentState.aligned => Colors.green.shade600,
+    ImuTimeAlignmentState.uncertain => Colors.orange.shade700,
+  };
+}
+
+/// Green >= 99%, orange >= 95%, red below or when nothing arrived for
+/// [noDataThreshold] (2 s at 104 Hz, data watchdog; 3 s if not given).
+_ReceptionDescription _describeReception(
+  WearableReceptionMonitor? monitor,
+  DateTime now, {
+  Duration? noDataThreshold,
+}) {
+  if (monitor == null) {
+    return const _ReceptionDescription(
+      'Samples received (10 s): N/A',
+      _ReceptionLevel.unknown,
+    );
+  }
+
+  final silence = monitor.timeSinceLastPacket(now);
+  if (silence == null) {
+    return const _ReceptionDescription(
+      'Samples received (10 s): waiting for data',
+      _ReceptionLevel.unknown,
+    );
+  }
+  if (silence >= (noDataThreshold ?? const Duration(seconds: 3))) {
+    return _ReceptionDescription(
+      'No IMU data for ${silence.inSeconds} s',
+      _ReceptionLevel.bad,
+    );
+  }
+
+  final percent = monitor.receivedPercent(now);
+  if (percent == null) {
+    return const _ReceptionDescription(
+      'Samples received (10 s): N/A',
+      _ReceptionLevel.unknown,
+    );
+  }
+
+  final level = percent >= 99.0
+      ? _ReceptionLevel.good
+      : percent >= 95.0
+          ? _ReceptionLevel.warning
+          : _ReceptionLevel.bad;
+  return _ReceptionDescription(
+    'Samples received (10 s): ${percent.toStringAsFixed(1)}%',
+    level,
+  );
 }
 
 const List<_WearableMetricDefinition> _wearableMetricDefinitions = [
@@ -6173,6 +7006,27 @@ const List<_WearableMetricDefinition> _wearableMetricDefinitions = [
     unit: 'dps',
     decimals: 2,
   ),
+  _WearableMetricDefinition(
+    metric: _WearableMetric.magnetometerX,
+    label: 'Magnetometer X',
+    unit: 'uT',
+    decimals: 2,
+    showZeroLine: true,
+  ),
+  _WearableMetricDefinition(
+    metric: _WearableMetric.magnetometerY,
+    label: 'Magnetometer Y',
+    unit: 'uT',
+    decimals: 2,
+    showZeroLine: true,
+  ),
+  _WearableMetricDefinition(
+    metric: _WearableMetric.magnetometerZ,
+    label: 'Magnetometer Z',
+    unit: 'uT',
+    decimals: 2,
+    showZeroLine: true,
+  ),
 ];
 
 class _WearableMetricDefinition {
@@ -6206,13 +7060,20 @@ class _WearableMetricSeries {
 
   double? get mean => count == 0 ? null : sum / count;
 
+  /// [time] = aligned phone time of the sample (tp). When the alignment
+  /// line is refitted the new times can start a few ms before the last
+  /// drawn ones: those last points are removed, so the line never goes back.
   void addSample({
-    required DateTime receivedAt,
+    required DateTime time,
     required double value,
   }) {
+    while (visibleSamples.isNotEmpty &&
+        !visibleSamples.last.time.isBefore(time)) {
+      visibleSamples.removeLast();
+    }
     visibleSamples.add(
       _WearableChartSample(
-        receivedAt: receivedAt,
+        time: time,
         value: value,
       ),
     );
@@ -6226,7 +7087,7 @@ class _WearableMetricSeries {
 
   void pruneBefore(DateTime cutoff) {
     while (visibleSamples.isNotEmpty &&
-        visibleSamples.first.receivedAt.isBefore(cutoff)) {
+        visibleSamples.first.time.isBefore(cutoff)) {
       visibleSamples.removeAt(0);
     }
   }
@@ -6234,11 +7095,12 @@ class _WearableMetricSeries {
 
 class _WearableChartSample {
   const _WearableChartSample({
-    required this.receivedAt,
+    required this.time,
     required this.value,
   });
 
-  final DateTime receivedAt;
+  /// Aligned phone time of the sample (tp).
+  final DateTime time;
   final double value;
 }
 
@@ -6346,7 +7208,7 @@ class _WearableMetricChartCard extends StatelessWidget {
     final start = end.subtract(windowDuration);
     final windowSeconds = windowDuration.inMilliseconds / 1000;
     final spots = series.visibleSamples.map((sample) {
-      final seconds = sample.receivedAt.difference(start).inMilliseconds / 1000;
+      final seconds = sample.time.difference(start).inMilliseconds / 1000;
       return FlSpot(seconds.clamp(0, windowSeconds).toDouble(), sample.value);
     }).toList(growable: false);
 
@@ -6583,103 +7445,17 @@ class _WearableMetricChartCard extends StatelessWidget {
   }
 }
 
-class WearableAcquisitionCompletedPage extends StatelessWidget {
-  const WearableAcquisitionCompletedPage({
-    super.key,
-    required this.csvLogger,
-  });
-
-  final WearableAcquisitionCsvLogger csvLogger;
-
-  Future<void> _downloadData(BuildContext context) async {
-    try {
-      await csvLogger.exportToDownloadsOrShare(
-        sharePositionOrigin: _shareOriginFor(context),
-      );
-      if (!context.mounted) {
-        return;
-      }
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('CSV file saved successfully')),
-      );
-    } catch (error, stackTrace) {
-      debugPrint('CSV export failed: $error');
-      debugPrintStack(stackTrace: stackTrace);
-      if (!context.mounted) {
-        return;
-      }
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not save CSV file')),
-      );
-    }
-  }
-
-  void _goHome(BuildContext context) {
-    Navigator.of(context).pushAndRemoveUntil(
-      MaterialPageRoute<void>(
-        builder: (_) => const SectionPage(
-          sectionName: 'user',
-          message: 'Welcome to the user section!',
-        ),
-      ),
-      (_) => false,
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return PopScope(
-      canPop: false,
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text('Acquisition completed'),
-          automaticallyImplyLeading: false,
-        ),
-        body: SafeArea(
-          child: Center(
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 360),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    FilledButton.icon(
-                      icon: const Icon(Icons.download),
-                      label: const Text('Download data'),
-                      onPressed: () => unawaited(_downloadData(context)),
-                    ),
-                    const SizedBox(height: 24),
-                    IconButton(
-                      icon: const Icon(Icons.home),
-                      iconSize: 40,
-                      onPressed: () => _goHome(context),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
+/// Settings of one environmental monitor of the multi-device acquisition: it
+/// only collects the configuration and hands it back, nothing is sent here.
 class DeviceConfigurationPage extends StatefulWidget {
   const DeviceConfigurationPage({
     super.key,
-    required this.device,
     this.initialConfiguration,
-    this.onConfigurationConfirmed,
+    required this.onConfigurationConfirmed,
   });
 
-  final BluetoothDevice device;
   final BleConfiguration? initialConfiguration;
-  final ValueChanged<BleConfiguration>? onConfigurationConfirmed;
+  final ValueChanged<BleConfiguration> onConfigurationConfirmed;
 
   @override
   State<DeviceConfigurationPage> createState() =>
@@ -6724,11 +7500,6 @@ class _DeviceConfigurationPageState extends State<DeviceConfigurationPage> {
   ];
 
   int _samplingFrequencyIndex = 0;
-  bool _isContinuing = false;
-
-  bool get _isConfigurationOnly {
-    return widget.onConfigurationConfirmed != null;
-  }
 
   int get _selectedSamplingFrequency {
     return _samplingFrequencies[_samplingFrequencyIndex];
@@ -6777,52 +7548,18 @@ class _DeviceConfigurationPageState extends State<DeviceConfigurationPage> {
     });
   }
 
-  void _openAcquisitionInitializationPage() {
-    if (_isContinuing) {
-      return;
-    }
-
-    final configuration = BleConfiguration(
-      enabledOptions: Map<String, bool>.from(_options),
-      samplingFrequencySeconds: _selectedSamplingFrequency,
-    );
-
-    if (_isConfigurationOnly) {
-      widget.onConfigurationConfirmed?.call(configuration);
-      Navigator.of(context).pop();
-      return;
-    }
-
-    setState(() {
-      _isContinuing = true;
-    });
-
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => AcquisitionInitializationPage(
-          device: widget.device,
-          configuration: configuration,
-        ),
+  void _confirmConfiguration() {
+    widget.onConfigurationConfirmed(
+      BleConfiguration(
+        enabledOptions: Map<String, bool>.from(_options),
+        samplingFrequencySeconds: _selectedSamplingFrequency,
       ),
-    ).whenComplete(() {
-      if (!mounted) {
-        return;
-      }
-
-      setState(() {
-        _isContinuing = false;
-      });
-    });
+    );
+    Navigator.of(context).pop();
   }
 
   @override
   Widget build(BuildContext context) {
-    final buttonText = _isConfigurationOnly
-        ? 'Confirm Configuration'
-        : _isContinuing
-            ? 'Opening...'
-            : 'Continue';
-
     return Scaffold(
       appBar: AppBar(
         title: const Text('Device Configuration'),
@@ -6877,9 +7614,8 @@ class _DeviceConfigurationPageState extends State<DeviceConfigurationPage> {
               width: double.infinity,
               height: 52,
               child: FilledButton(
-                onPressed:
-                    _isContinuing ? null : _openAcquisitionInitializationPage,
-                child: Text(buttonText),
+                onPressed: _confirmConfiguration,
+                child: const Text('Confirm Configuration'),
               ),
             ),
           ),
@@ -7066,1141 +7802,6 @@ class _MeasurementChartSample {
 enum _LiveVisualizationMode {
   cards,
   charts,
-}
-
-class AcquisitionInitializationPage extends StatefulWidget {
-  const AcquisitionInitializationPage({
-    super.key,
-    required this.device,
-    required this.configuration,
-  });
-
-  final BluetoothDevice device;
-  final BleConfiguration configuration;
-
-  @override
-  State<AcquisitionInitializationPage> createState() =>
-      _AcquisitionInitializationPageState();
-}
-
-class _AcquisitionInitializationPageState
-    extends State<AcquisitionInitializationPage> with WidgetsBindingObserver {
-  late BluetoothDevice _activeDevice;
-  late final String _deviceDisplayName;
-  late final BleConfigurationService _service;
-  late final OpenRemoteMqttService _mqttService;
-  late final AcquisitionCsvLogger _csvLogger;
-  late final GpsLocationService _gpsLocationService;
-  late final List<_MeasurementDefinition> _visibleMeasurements;
-  late final Map<String, _MeasurementDefinition> _visibleMeasurementsByPrefix;
-
-  final List<BleNotificationMessage> _messages = [];
-  final Map<String, _LiveMeasurementValue> _liveMeasurementValues = {};
-  final Map<String, List<_MeasurementChartSample>> _chartSamplesByPrefix = {};
-  StreamSubscription<BleNotificationMessage>? _messagesSubscription;
-  StreamSubscription<BluetoothConnectionState>? _connectionSubscription;
-  StreamSubscription<OpenRemoteMqttState>? _mqttStateSubscription;
-
-  bool _isInitializing = true;
-  bool _initializationStarted = false;
-  bool _acquisitionStarted = false;
-  bool _acquisitionStopped = false;
-  bool _isStoppingAcquisition = false;
-  String? _errorMessage;
-  bool _canRetry = false;
-  bool _requiresReconnect = false;
-  bool _foregroundServiceStarted = false;
-  bool _bleDisconnectedDuringActiveAcquisition = false;
-  int _bleDisconnectionAlertVersion = 0;
-  _BleReconnectStatus _bleReconnectStatus = _BleReconnectStatus.disconnected;
-  String? _bleReconnectFailureMessage;
-  final Set<String> _dismissedBleAlertKeys = {};
-  final ValueNotifier<int> _bleAlertRevision = ValueNotifier<int>(0);
-  late final _BleAutoReconnectCoordinator _bleAutoReconnectCoordinator;
-  Timer? _bleAlertBeepTimer;
-  BuildContext? _bleAlertDialogContext;
-  bool _bleAlertDialogOpen = false;
-  String? _backgroundStatusMessage;
-  _LiveVisualizationMode _visualizationMode = _LiveVisualizationMode.cards;
-  OpenRemoteMqttState _mqttState = const OpenRemoteMqttState(
-    status: OpenRemoteMqttStatus.disconnected,
-  );
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addObserver(this);
-    _activeDevice = widget.device;
-    _deviceDisplayName = _deviceName(_activeDevice);
-    _service = BleConfigurationService(_activeDevice);
-    _mqttService = OpenRemoteMqttService();
-    _csvLogger = AcquisitionCsvLogger();
-    _gpsLocationService = GpsLocationService();
-    _bleAutoReconnectCoordinator = _BleAutoReconnectCoordinator(
-      runAutomaticCycle: _runSingleAutomaticBleReconnectCycle,
-      hasPendingWork: _hasSingleAutomaticBleReconnectWork,
-      canContinue: _canContinueSingleAutomaticBleReconnect,
-      onStateChanged: _handleSingleAutoReconnectStateChanged,
-    );
-    _visibleMeasurements = _measurementDefinitions
-        .where(
-          (definition) =>
-              widget.configuration.enabledOptions[definition.label] ?? false,
-        )
-        .toList(growable: false);
-    _visibleMeasurementsByPrefix = {
-      for (final definition in _visibleMeasurements)
-        definition.prefix: definition,
-    };
-    _messagesSubscription = _service.messages.listen((message) {
-      if (_acquisitionStopped) {
-        return;
-      }
-
-      if (mounted) {
-        setState(() {
-          _messages.add(message);
-          _updateLiveMeasurement(message);
-        });
-      } else {
-        _messages.add(message);
-        _updateLiveMeasurement(message);
-      }
-      if (_acquisitionStarted && _csvLogger.isStarted) {
-        unawaited(
-          _csvLogger.appendBleMessage(
-            receivedAt: message.receivedAt,
-            deviceName: _deviceDisplayName,
-            gpsCoordinates: _gpsLocationService.currentCoordinates,
-            value: message.value,
-          ),
-        );
-      }
-      unawaited(_publishPm10IfConnected(message.value));
-    });
-    _attachConnectionListener();
-    _mqttStateSubscription = _mqttService.states.listen((state) {
-      if (!mounted) {
-        return;
-      }
-
-      setState(() {
-        _mqttState = state;
-      });
-
-      if (state.status == OpenRemoteMqttStatus.failed &&
-          state.message != null) {
-        _appendLog('OpenRemote: ${state.message}');
-      }
-    });
-
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _startInitialization();
-    });
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        _syncSingleBleDisconnectionAlertDialog();
-      });
-      return;
-    }
-
-    _stopSingleBleAlertAlarm();
-  }
-
-  void _attachConnectionListener() {
-    unawaited(_connectionSubscription?.cancel());
-    _connectionSubscription = _service.connectionState.listen((state) {
-      if (_acquisitionStopped ||
-          _isStoppingAcquisition ||
-          state != BluetoothConnectionState.disconnected) {
-        return;
-      }
-
-      if (_acquisitionStarted) {
-        _markSingleBleDisconnectedDuringAcquisition();
-        return;
-      }
-
-      if (!mounted) {
-        return;
-      }
-
-      setState(() {
-        _isInitializing = false;
-        _errorMessage = 'BLE device disconnected.';
-        _canRetry = true;
-        _requiresReconnect = true;
-      });
-      _initializationStarted = false;
-    });
-  }
-
-  void _markSingleBleDisconnectedDuringAcquisition() {
-    if (_isStoppingAcquisition || _acquisitionStopped) {
-      return;
-    }
-
-    if (_bleDisconnectedDuringActiveAcquisition &&
-        _bleReconnectStatus != _BleReconnectStatus.reconnected) {
-      return;
-    }
-
-    if (mounted) {
-      setState(() {
-        _isInitializing = false;
-        _bleDisconnectedDuringActiveAcquisition = true;
-        _bleDisconnectionAlertVersion += 1;
-        _bleReconnectStatus = _BleReconnectStatus.disconnected;
-        _bleReconnectFailureMessage = null;
-      });
-    } else {
-      _bleDisconnectedDuringActiveAcquisition = true;
-      _bleDisconnectionAlertVersion += 1;
-      _bleReconnectStatus = _BleReconnectStatus.disconnected;
-      _bleReconnectFailureMessage = null;
-    }
-    _notifySingleBleAlertChanged();
-    _initializationStarted = false;
-
-    unawaited(
-      DisconnectionNotifications.showDisconnected(
-        _deviceDisplayName,
-        appInForeground: _ActiveAcquisitionRuntime.isForegroundVisible,
-      ),
-    );
-    unawaited(
-      AndroidAcquisitionForegroundService.showBleDisconnectionAlert(
-        _deviceDisplayName,
-      ),
-    );
-    _bleAutoReconnectCoordinator.start();
-
-    if (!_ActiveAcquisitionRuntime.isForegroundVisible) {
-      return;
-    }
-
-    _syncSingleBleDisconnectionAlertDialog();
-  }
-
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    _bleAutoReconnectCoordinator.cancel(notify: false);
-    _stopSingleBleAlertAlarm();
-    _bleAlertRevision.dispose();
-    if (_acquisitionStarted && !_acquisitionStopped) {
-      super.dispose();
-      return;
-    }
-
-    unawaited(_messagesSubscription?.cancel());
-    unawaited(_connectionSubscription?.cancel());
-    unawaited(_mqttStateSubscription?.cancel());
-    if (!_acquisitionStarted || _acquisitionStopped) {
-      unawaited(_csvLogger.stop());
-      unawaited(_gpsLocationService.dispose());
-      unawaited(_mqttService.dispose());
-      unawaited(_service.dispose());
-      unawaited(AndroidAcquisitionForegroundService.stop());
-    }
-    super.dispose();
-  }
-
-  Future<void> _startInitialization() async {
-    if (_initializationStarted) {
-      return;
-    }
-
-    _initializationStarted = true;
-
-    if (mounted) {
-      setState(() {
-        _isInitializing = true;
-        _errorMessage = null;
-        _canRetry = false;
-        _requiresReconnect = false;
-        _bleDisconnectedDuringActiveAcquisition = false;
-        _bleReconnectStatus = _BleReconnectStatus.disconnected;
-        _bleReconnectFailureMessage = null;
-        if (!_acquisitionStarted) {
-          _messages.clear();
-          _liveMeasurementValues.clear();
-          _chartSamplesByPrefix.clear();
-        }
-      });
-    }
-
-    try {
-      await _service.initialize(widget.configuration);
-      if (!_csvLogger.isStarted) {
-        await _csvLogger.start();
-        await _gpsLocationService.start();
-        final gpsStatusMessage = _gpsLocationService.statusMessage;
-        if (gpsStatusMessage != null) {
-          _backgroundStatusMessage = _mergeStatusMessage(
-            _backgroundStatusMessage,
-            gpsStatusMessage,
-          );
-        }
-      }
-      _acquisitionStarted = true;
-      await _activateAndroidBackgroundSupport();
-      if (!mounted) {
-        return;
-      }
-
-      setState(() {
-        _isInitializing = false;
-      });
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-
-      setState(() {
-        _isInitializing = false;
-        _errorMessage = error.toString();
-        _canRetry = error is BleConfigurationException && error.canRetry;
-        _requiresReconnect = false;
-      });
-      await AndroidAcquisitionForegroundService.clearBleDisconnectionAlert();
-      await AndroidAcquisitionForegroundService.stop();
-    }
-  }
-
-  Future<void> _activateAndroidBackgroundSupport() async {
-    if (Platform.isAndroid) {
-      final notificationStatus = await Permission.notification.request();
-      if (!notificationStatus.isGranted) {
-        _backgroundStatusMessage = _mergeStatusMessage(
-          _backgroundStatusMessage,
-          'Android background acquisition may be unreliable without the persistent notification.',
-        );
-      }
-
-      try {
-        await AndroidAcquisitionForegroundService.start();
-        _foregroundServiceStarted = true;
-      } catch (error) {
-        _backgroundStatusMessage = _mergeStatusMessage(
-          _backgroundStatusMessage,
-          'Android background acquisition may be unreliable: $error',
-        );
-      }
-    }
-
-    // Platform-independent: see UIBackgroundModes bluetooth-central on iOS.
-    await _ActiveAcquisitionRuntime.markActive();
-    await AcquisitionRecoveryStore.saveActive(
-      acquisitionType: 'environmentalMonitor',
-      deviceNames: [_deviceDisplayName],
-      deviceTypes: [KnownDeviceType.environmentalMonitor.name],
-      configurationSummaries: [
-        _summarizeEnvironmentalConfiguration(widget.configuration),
-      ],
-      startedAt: DateTime.now(),
-      logicalRoute: 'acquisition',
-      status: 'running',
-      csvFileName: _csvLogger.fileName,
-      csvFilePath: _csvLogger.file?.path,
-    );
-  }
-
-  Future<void> _retryInitialization() async {
-    if (_isInitializing) {
-      return;
-    }
-
-    _initializationStarted = false;
-    await _startInitialization();
-  }
-
-  Future<void> _reconnectAndRestartInitialization() async {
-    if (_acquisitionStarted && _bleDisconnectedDuringActiveAcquisition) {
-      await _reconnectSingleEnvironmentalAfterDisconnection();
-      return;
-    }
-
-    if (_isInitializing) {
-      return;
-    }
-
-    if (mounted) {
-      setState(() {
-        _isInitializing = true;
-        _errorMessage = null;
-        _canRetry = false;
-      });
-    }
-
-    try {
-      await _activeDevice.connect(
-        license: License.nonprofit,
-        timeout: const Duration(seconds: 12),
-      );
-      _initializationStarted = false;
-      await _startInitialization();
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-
-      setState(() {
-        _isInitializing = false;
-        _errorMessage = 'Could not reconnect to $_deviceDisplayName: $error';
-        _canRetry = true;
-        _requiresReconnect = true;
-      });
-    }
-  }
-
-  Future<void> _reconnectSingleEnvironmentalAfterDisconnection() async {
-    if (!_canAttemptSingleBleReconnect()) {
-      return;
-    }
-
-    await _bleAutoReconnectCoordinator.requestImmediate(
-      operation: _runSingleBleReconnectAttempt,
-    );
-  }
-
-  Future<void> _runSingleAutomaticBleReconnectCycle() async {
-    if (!_canAttemptSingleBleReconnect()) {
-      return;
-    }
-
-    await _runSingleBleReconnectAttempt();
-  }
-
-  Future<void> _runSingleBleReconnectAttempt() async {
-    if (!_canAttemptSingleBleReconnect()) {
-      return;
-    }
-
-    setState(() {
-      _bleReconnectStatus = _BleReconnectStatus.reconnecting;
-      _bleReconnectFailureMessage = null;
-    });
-    _notifySingleBleAlertChanged();
-
-    try {
-      final reconnectedDevice = await _BleReconnectHelper.reconnect(
-        currentDevice: _activeDevice,
-        deviceId: _activeDevice.remoteId.toString(),
-        deviceName: _deviceDisplayName,
-      );
-      _activeDevice = reconnectedDevice;
-      if (!_canContinueSingleAutomaticBleReconnect()) {
-        return;
-      }
-      await _service.resumeNotificationsAfterReconnect(
-        reconnectedDevice: reconnectedDevice,
-      );
-      _attachConnectionListener();
-
-      if (!_canContinueSingleAutomaticBleReconnect()) {
-        return;
-      }
-
-      setState(() {
-        _bleDisconnectedDuringActiveAcquisition = false;
-        _bleReconnectStatus = _BleReconnectStatus.reconnected;
-        _bleReconnectFailureMessage = null;
-      });
-      _notifySingleBleAlertChanged();
-      unawaited(AndroidAcquisitionForegroundService.clearBleDisconnectionAlert());
-      _closeSingleBleAlertDialog(dismissCurrentDevice: false);
-    } catch (_) {
-      try {
-        await _activeDevice.disconnect();
-      } catch (_) {}
-
-      if (!_canContinueSingleAutomaticBleReconnect()) {
-        return;
-      }
-
-      setState(() {
-        _bleDisconnectedDuringActiveAcquisition = true;
-        _bleReconnectStatus = _BleReconnectStatus.failed;
-        _bleReconnectFailureMessage =
-            'Could not reconnect to $_deviceDisplayName. Move closer and try again.';
-      });
-      _notifySingleBleAlertChanged();
-    }
-  }
-
-  bool _hasSingleAutomaticBleReconnectWork() {
-    return _bleDisconnectedDuringActiveAcquisition &&
-        !_dismissedBleAlertKeys.contains(_singleBleAlertKey);
-  }
-
-  bool _canContinueSingleAutomaticBleReconnect() {
-    return mounted && !_isStoppingAcquisition && !_acquisitionStopped;
-  }
-
-  bool _canAttemptSingleBleReconnect() {
-    return _canContinueSingleAutomaticBleReconnect() &&
-        _acquisitionStarted &&
-        _bleDisconnectedDuringActiveAcquisition &&
-        !_dismissedBleAlertKeys.contains(_singleBleAlertKey) &&
-        _bleReconnectStatus != _BleReconnectStatus.reconnecting &&
-        _bleReconnectStatus != _BleReconnectStatus.reconnected;
-  }
-
-  void _handleSingleAutoReconnectStateChanged() {
-    _notifySingleBleAlertChanged();
-    _runOutsideBuildPhase(() {
-      if (mounted) {
-        setState(() {});
-      }
-    });
-  }
-
-  void _syncSingleBleDisconnectionAlertDialog() {
-    if (!mounted) {
-      return;
-    }
-
-    if (_bleAlertDialogOpen) {
-      if (!_bleDisconnectedDuringActiveAcquisition) {
-        _closeSingleBleAlertDialog(dismissCurrentDevice: false);
-      }
-      return;
-    }
-
-    if (!_ActiveAcquisitionRuntime.isForegroundVisible ||
-        !_bleDisconnectedDuringActiveAcquisition ||
-        _dismissedBleAlertKeys.contains(_singleBleAlertKey)) {
-      return;
-    }
-
-    _showSingleBleAlertDialog();
-  }
-
-  void _showSingleBleAlertDialog() {
-    if (_bleAlertDialogOpen || !mounted) {
-      return;
-    }
-
-    _bleAlertDialogOpen = true;
-    _startSingleBleAlertAlarm();
-    unawaited(
-      showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (dialogContext) {
-          _bleAlertDialogContext = dialogContext;
-          return ValueListenableBuilder<int>(
-            valueListenable: _bleAlertRevision,
-            builder: (_, _, _) {
-              return _BleDisconnectionAlertDialog(
-                items: [_singleBleAlertItem],
-                onClose: () {
-                  _closeSingleBleAlertDialog(dismissCurrentDevice: true);
-                },
-              );
-            },
-          );
-        },
-      ).whenComplete(() {
-        _bleAlertDialogOpen = false;
-        _bleAlertDialogContext = null;
-        _stopSingleBleAlertAlarm();
-        if (mounted) {
-          setState(() {});
-        }
-      }),
-    );
-  }
-
-  _BleDisconnectionAlertItem get _singleBleAlertItem {
-    return _BleDisconnectionAlertItem(
-      id: _activeDevice.remoteId.toString(),
-      deviceName: _deviceDisplayName,
-      status: _bleReconnectStatus,
-      reconnectEnabled: !_bleAutoReconnectCoordinator.isOperationInProgress &&
-          !_isStoppingAcquisition &&
-          !_acquisitionStopped,
-      failureMessage: _bleReconnectFailureMessage,
-      onReconnect: () {
-        unawaited(_reconnectSingleEnvironmentalAfterDisconnection());
-      },
-    );
-  }
-
-  void _closeSingleBleAlertDialog({required bool dismissCurrentDevice}) {
-    if (dismissCurrentDevice && _bleDisconnectedDuringActiveAcquisition) {
-      _dismissedBleAlertKeys.add(_singleBleAlertKey);
-      _bleAutoReconnectCoordinator.cancel();
-    }
-
-    _stopSingleBleAlertAlarm();
-    final dialogContext = _bleAlertDialogContext;
-    _bleAlertDialogContext = null;
-    if (dialogContext != null) {
-      Navigator.of(dialogContext).pop();
-    }
-  }
-
-  void _startSingleBleAlertAlarm() {
-    _stopSingleBleAlertAlarm();
-    _playSingleBleAlertCue();
-    if (!Platform.isAndroid) {
-      // iOS: un solo avviso per disconnessione, niente ripetizione.
-      return;
-    }
-
-    _bleAlertBeepTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-      _playSingleBleAlertCue();
-    });
-  }
-
-  void _stopSingleBleAlertAlarm() {
-    _bleAlertBeepTimer?.cancel();
-    _bleAlertBeepTimer = null;
-  }
-
-  void _playSingleBleAlertCue() {
-    if (Platform.isAndroid) {
-      unawaited(
-        AndroidAcquisitionForegroundService.playBleDisconnectionAlarmCue(),
-      );
-    }
-
-    unawaited(SystemSound.play(SystemSoundType.alert).catchError((_) {}));
-    unawaited(HapticFeedback.vibrate().catchError((_) {}));
-  }
-
-  void _notifySingleBleAlertChanged() {
-    _bleAlertRevision.value += 1;
-  }
-
-  String get _singleBleAlertKey {
-    return '${_activeDevice.remoteId}:$_bleDisconnectionAlertVersion';
-  }
-
-  Future<void> _connectOpenRemote() async {
-    if (_mqttState.status == OpenRemoteMqttStatus.connecting ||
-        _mqttState.status == OpenRemoteMqttStatus.connected) {
-      return;
-    }
-
-    await _mqttService.connect();
-  }
-
-  Future<void> _publishPm10IfConnected(String bleValue) async {
-    if (!_mqttService.isConnected) {
-      return;
-    }
-
-    final pm10 = parsePm10Value(bleValue);
-    if (pm10 == null) {
-      return;
-    }
-
-    final sent = await _mqttService.publishPm10(pm10);
-    if (!sent || !mounted) {
-      return;
-    }
-
-    _appendLog('MQTT sent — PM10: ${_formatPm10(pm10)}');
-  }
-
-  void _updateLiveMeasurement(BleNotificationMessage message) {
-    final separatorIndex = message.value.indexOf(':');
-    if (separatorIndex <= 0) {
-      return;
-    }
-
-    final prefix = message.value.substring(0, separatorIndex);
-    final definition = _visibleMeasurementsByPrefix[prefix];
-    if (definition == null) {
-      return;
-    }
-
-    final rawValue = message.value.substring(separatorIndex + 1);
-    final parsedValue = double.tryParse(rawValue);
-    if (parsedValue == null) {
-      return;
-    }
-
-    final previous = _liveMeasurementValues[definition.prefix];
-    _liveMeasurementValues[definition.prefix] = _LiveMeasurementValue(
-      formattedValue: parsedValue.toStringAsFixed(1),
-      updatedAt: message.receivedAt,
-      updateCount: (previous?.updateCount ?? 0) + 1,
-    );
-
-    final samples = _chartSamplesByPrefix.putIfAbsent(
-      definition.prefix,
-      () => [],
-    );
-    samples.add(
-      _MeasurementChartSample(
-        receivedAt: message.receivedAt,
-        value: parsedValue,
-      ),
-    );
-    if (samples.length > 100) {
-      samples.removeRange(0, samples.length - 100);
-    }
-  }
-
-  void _appendLog(String value) {
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {
-      _messages.add(
-        BleNotificationMessage(
-          receivedAt: DateTime.now(),
-          value: value,
-        ),
-      );
-    });
-  }
-
-  String _formatPm10(double value) {
-    if (value == value.truncateToDouble()) {
-      return value.toInt().toString();
-    }
-
-    return value.toString();
-  }
-
-  String _formatDashboardTime(DateTime value) {
-    final local = value.toLocal();
-    final hour = local.hour.toString().padLeft(2, '0');
-    final minute = local.minute.toString().padLeft(2, '0');
-    final second = local.second.toString().padLeft(2, '0');
-    return '$hour:$minute:$second';
-  }
-
-  String _deviceName(BluetoothDevice device) {
-    final platformName = device.platformName.trim();
-    return platformName.isEmpty ? 'Unknown device' : platformName;
-  }
-
-  Future<void> _stopAcquisition() async {
-    if (_isStoppingAcquisition || _acquisitionStopped) {
-      return;
-    }
-
-    _bleAutoReconnectCoordinator.cancel();
-    setState(() {
-      _isStoppingAcquisition = true;
-      _acquisitionStopped = true;
-    });
-
-    try {
-      await _messagesSubscription?.cancel();
-      _messagesSubscription = null;
-      await _csvLogger.stop();
-      await _gpsLocationService.stop();
-      await AndroidAcquisitionForegroundService.clearBleDisconnectionAlert();
-      await AndroidAcquisitionForegroundService.stop();
-      await AcquisitionRecoveryStore.clear();
-      await _ActiveAcquisitionRuntime.markInactive();
-
-      if (!mounted) {
-        return;
-      }
-
-      await Navigator.of(context).push(
-        MaterialPageRoute<void>(
-          builder: (_) => AcquisitionCompletedPage(csvLogger: _csvLogger),
-        ),
-      );
-    } catch (error) {
-      if (!mounted) {
-        return;
-      }
-
-      setState(() {
-        _acquisitionStopped = false;
-        _isStoppingAcquisition = false;
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not stop acquisition')),
-      );
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final title = _isInitializing || (_errorMessage != null && !_acquisitionStarted)
-        ? 'Acquisition Initialization'
-        : 'Acquisition in progress...';
-
-    return PopScope(
-      canPop: !_isInitializing,
-      child: AbsorbPointer(
-        absorbing: _isInitializing,
-        child: Scaffold(
-          backgroundColor: Colors.white,
-          appBar: AppBar(
-            backgroundColor: Colors.white,
-            title: Text(title),
-          ),
-          body: SafeArea(
-            child: _buildBody(context),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildBody(BuildContext context) {
-    if (_isInitializing) {
-      return const Center(
-        child: CircularProgressIndicator(),
-      );
-    }
-
-    if (_errorMessage != null && !_acquisitionStarted) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                _errorMessage!,
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Theme.of(context).colorScheme.error),
-              ),
-              if (_canRetry) ...[
-                const SizedBox(height: 16),
-                FilledButton(
-                  onPressed: _requiresReconnect
-                      ? _reconnectAndRestartInitialization
-                      : _retryInitialization,
-                  child: Text(_requiresReconnect ? 'Reconnect' : 'Retry'),
-                ),
-              ],
-            ],
-          ),
-        ),
-      );
-    }
-
-    return Column(
-      children: [
-        _buildVisualizationModeSelector(),
-        if (_bleDisconnectedDuringActiveAcquisition)
-          _buildSingleBleDisconnectedBanner(),
-        _buildBackgroundStatus(),
-        Expanded(
-          child: _buildLiveVisualization(),
-        ),
-        _buildStopAcquisitionButton(),
-        _buildOpenRemoteBanner(context),
-      ],
-    );
-  }
-
-  Widget _buildSingleBleDisconnectedBanner() {
-    final colorScheme = Theme.of(context).colorScheme;
-    final message = _bleReconnectFailureMessage ?? _bleReconnectStatus.label;
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: colorScheme.errorContainer,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          child: Row(
-            children: [
-              Icon(
-                Icons.warning_amber_rounded,
-                color: colorScheme.onErrorContainer,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  message,
-                  style: TextStyle(color: colorScheme.onErrorContainer),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildBackgroundStatus() {
-    if (!Platform.isAndroid) {
-      return const SizedBox.shrink();
-    }
-
-    final warning = _backgroundStatusMessage;
-    final colorScheme = Theme.of(context).colorScheme;
-    final backgroundColor = warning == null
-        ? Colors.green.shade50
-        : colorScheme.errorContainer;
-    final foregroundColor = warning == null
-        ? Colors.green.shade900
-        : colorScheme.onErrorContainer;
-    final text = warning ??
-        (_foregroundServiceStarted
-            ? 'Background acquisition active'
-            : 'Background acquisition starting');
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: backgroundColor,
-          borderRadius: BorderRadius.circular(8),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          child: Row(
-            children: [
-              Icon(
-                warning == null
-                    ? Icons.notifications_active
-                    : Icons.warning_amber_rounded,
-                size: 18,
-                color: foregroundColor,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  text,
-                  style: TextStyle(color: foregroundColor),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildVisualizationModeSelector() {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-      child: Align(
-        alignment: Alignment.centerRight,
-        child: SegmentedButton<_LiveVisualizationMode>(
-          showSelectedIcon: false,
-          segments: const [
-            ButtonSegment<_LiveVisualizationMode>(
-              value: _LiveVisualizationMode.cards,
-              icon: _CardsModeIcon(),
-              tooltip: 'Measurement cards',
-            ),
-            ButtonSegment<_LiveVisualizationMode>(
-              value: _LiveVisualizationMode.charts,
-              icon: _ChartModeIcon(),
-              tooltip: 'Line charts',
-            ),
-          ],
-          selected: {_visualizationMode},
-          onSelectionChanged: (selection) {
-            setState(() {
-              _visualizationMode = selection.first;
-            });
-          },
-        ),
-      ),
-    );
-  }
-
-  Widget _buildLiveVisualization() {
-    return switch (_visualizationMode) {
-      _LiveVisualizationMode.cards => _buildLiveMeasurementsGrid(),
-      _LiveVisualizationMode.charts => _buildLiveMeasurementsCharts(),
-    };
-  }
-
-  Widget _buildStopAcquisitionButton() {
-    return SafeArea(
-      top: false,
-      bottom: false,
-      minimum: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-      child: SizedBox(
-        width: double.infinity,
-        height: 48,
-        child: FilledButton(
-          onPressed: _isStoppingAcquisition ? null : _stopAcquisition,
-          child: Text(
-            _isStoppingAcquisition ? 'Stopping...' : 'Stop acquisition',
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildLiveMeasurementsGrid() {
-    if (_visibleMeasurements.isEmpty) {
-      return const Center(
-        child: Padding(
-          padding: EdgeInsets.all(24),
-          child: Text(
-            'No measurements selected.',
-            textAlign: TextAlign.center,
-          ),
-        ),
-      );
-    }
-
-    return GridView.builder(
-      padding: const EdgeInsets.all(16),
-      itemCount: _visibleMeasurements.length,
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 2,
-        crossAxisSpacing: 12,
-        mainAxisSpacing: 12,
-        childAspectRatio: 0.9,
-      ),
-      itemBuilder: (context, index) {
-        final definition = _visibleMeasurements[index];
-        final value = _liveMeasurementValues[definition.prefix];
-
-        return _LiveMeasurementCard(
-          definition: definition,
-          value: value,
-          updatedAtText: value == null
-              ? 'No data received yet'
-              : _formatDashboardTime(value.updatedAt),
-        );
-      },
-    );
-  }
-
-  Widget _buildLiveMeasurementsCharts() {
-    if (_visibleMeasurements.isEmpty) {
-      return const Center(
-        child: Padding(
-          padding: EdgeInsets.all(24),
-          child: Text(
-            'No measurements selected.',
-            textAlign: TextAlign.center,
-          ),
-        ),
-      );
-    }
-
-    return ListView.separated(
-      padding: const EdgeInsets.all(16),
-      itemCount: _visibleMeasurements.length,
-      separatorBuilder: (_, _) => const SizedBox(height: 12),
-      itemBuilder: (context, index) {
-        final definition = _visibleMeasurements[index];
-        final samples = _chartSamplesByPrefix[definition.prefix] ?? const [];
-        final value = _liveMeasurementValues[definition.prefix];
-
-        return _LiveMeasurementChartCard(
-          definition: definition,
-          samples: samples,
-          currentValue: value,
-          formatTime: _formatDashboardTime,
-        );
-      },
-    );
-  }
-
-  Widget _buildOpenRemoteBanner(BuildContext context) {
-    final status = _mqttState.status;
-    final canTap = status == OpenRemoteMqttStatus.disconnected ||
-        status == OpenRemoteMqttStatus.failed;
-    final colorScheme = Theme.of(context).colorScheme;
-
-    final text = switch (status) {
-      OpenRemoteMqttStatus.connecting => 'Connecting to OpenRemote...',
-      OpenRemoteMqttStatus.connected => 'Connected to OpenRemote',
-      OpenRemoteMqttStatus.failed => 'Connection failed — Tap to retry',
-      OpenRemoteMqttStatus.disconnected => 'Connect to OpenRemote',
-    };
-
-    final backgroundColor = switch (status) {
-      OpenRemoteMqttStatus.connected => Colors.green.shade50,
-      OpenRemoteMqttStatus.failed => colorScheme.errorContainer,
-      OpenRemoteMqttStatus.connecting => colorScheme.secondaryContainer,
-      OpenRemoteMqttStatus.disconnected => colorScheme.surfaceContainerHighest,
-    };
-
-    final foregroundColor = switch (status) {
-      OpenRemoteMqttStatus.connected => Colors.green.shade900,
-      OpenRemoteMqttStatus.failed => colorScheme.onErrorContainer,
-      OpenRemoteMqttStatus.connecting => colorScheme.onSecondaryContainer,
-      OpenRemoteMqttStatus.disconnected => colorScheme.onSurfaceVariant,
-    };
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-      child: Material(
-        color: backgroundColor,
-        borderRadius: BorderRadius.circular(8),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(8),
-          onTap: canTap ? _connectOpenRemote : null,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-            child: Row(
-              children: [
-                Image.asset(
-                  'assets/images/openremote_logo.png',
-                  width: 36,
-                  height: 36,
-                  fit: BoxFit.contain,
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        text,
-                        style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                              color: foregroundColor,
-                            ),
-                      ),
-                      if (status == OpenRemoteMqttStatus.failed &&
-                          _mqttState.message != null) ...[
-                        const SizedBox(height: 2),
-                        Text(
-                          _mqttState.message!,
-                          style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                                color: foregroundColor,
-                              ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-                if (status == OpenRemoteMqttStatus.connecting)
-                  SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: foregroundColor,
-                    ),
-                  )
-                else if (status == OpenRemoteMqttStatus.connected)
-                  Icon(Icons.check_circle, color: foregroundColor)
-                else
-                  Icon(Icons.chevron_right, color: foregroundColor),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 }
 
 class _LiveMeasurementCard extends StatelessWidget {
@@ -8740,91 +8341,5 @@ class _ChartModeIconPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _ChartModeIconPainter oldDelegate) {
     return oldDelegate.color != color;
-  }
-}
-
-class AcquisitionCompletedPage extends StatelessWidget {
-  const AcquisitionCompletedPage({
-    super.key,
-    required this.csvLogger,
-  });
-
-  final AcquisitionCsvLogger csvLogger;
-
-  Future<void> _downloadData(BuildContext context) async {
-    try {
-      await csvLogger.exportToDownloadsOrShare(
-        sharePositionOrigin: _shareOriginFor(context),
-      );
-      if (!context.mounted) {
-        return;
-      }
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('CSV file saved successfully')),
-      );
-    } catch (error, stackTrace) {
-      debugPrint('CSV export failed: $error');
-      debugPrintStack(stackTrace: stackTrace);
-      if (!context.mounted) {
-        return;
-      }
-
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not save CSV file')),
-      );
-    }
-  }
-
-  void _goHome(BuildContext context) {
-    Navigator.of(context).pushAndRemoveUntil(
-      MaterialPageRoute<void>(
-        builder: (_) => const SectionPage(
-          sectionName: 'user',
-          message: 'Welcome to the user section!',
-        ),
-      ),
-      (_) => false,
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return PopScope(
-      canPop: false,
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text('Acquisition completed'),
-          automaticallyImplyLeading: false,
-        ),
-        body: SafeArea(
-          child: Center(
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 360),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    FilledButton.icon(
-                      icon: const Icon(Icons.download),
-                      label: const Text('Download data'),
-                      onPressed: () => unawaited(_downloadData(context)),
-                    ),
-                    const SizedBox(height: 24),
-                    IconButton(
-                      icon: const Icon(Icons.home),
-                      iconSize: 40,
-                      onPressed: () => _goHome(context),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
   }
 }
