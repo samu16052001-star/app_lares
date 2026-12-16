@@ -338,6 +338,14 @@ class _StopwatchPageState extends State<StopwatchPage> {
       return;
     }
     final name = _c.fileName();
+    // iOS share sheet anchor (required by share_plus on iOS), taken before
+    // any await.
+    final screen = MediaQuery.sizeOf(context);
+    final origin = Rect.fromCenter(
+      center: screen.center(Offset.zero),
+      width: 1,
+      height: 1,
+    );
     try {
       final file = await _writeTemp(name, _c.csv());
       await SharePlus.instance.share(
@@ -345,6 +353,7 @@ class _StopwatchPageState extends State<StopwatchPage> {
           files: [XFile(file.path, mimeType: 'text/csv', name: name)],
           subject: _c.subjectLine(),
           text: _c.summary(),
+          sharePositionOrigin: origin,
         ),
       );
     } catch (_) {
@@ -361,6 +370,14 @@ class _StopwatchPageState extends State<StopwatchPage> {
       return;
     }
     final name = _c.fileName();
+    // iOS share sheet anchor (required by share_plus on iOS), taken before
+    // any await.
+    final screen = MediaQuery.sizeOf(context);
+    final origin = Rect.fromCenter(
+      center: screen.center(Offset.zero),
+      width: 1,
+      height: 1,
+    );
     try {
       final file = await _writeTemp(name, _c.csv());
       if (Platform.isAndroid) {
@@ -381,6 +398,7 @@ class _StopwatchPageState extends State<StopwatchPage> {
         ShareParams(
           files: [XFile(file.path, mimeType: 'text/csv', name: name)],
           subject: name,
+          sharePositionOrigin: origin,
         ),
       );
     } catch (_) {

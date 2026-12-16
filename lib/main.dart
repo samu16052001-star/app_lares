@@ -20,6 +20,7 @@ import 'package:app_lares/services/gps_location_service.dart';
 import 'package:app_lares/services/environmental_open_remote.dart';
 import 'package:app_lares/services/mqtt_service.dart';
 import 'package:app_lares/services/respiratory_device_name_store.dart';
+import 'package:app_lares/services/disconnection_notifications.dart';
 import 'package:app_lares/services/unified_acquisition_csv_logger.dart';
 import 'package:app_lares/stopwatch/stopwatch_bar.dart';
 import 'package:app_lares/stopwatch/stopwatch_controller.dart';
@@ -34,6 +35,7 @@ import 'package:app_lares/widgets/polar_h10_live_section.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart' show Position;
 import 'package:permission_handler/permission_handler.dart';
@@ -196,6 +198,9 @@ class _ActiveAcquisitionRuntime {
 
   static Future<void> markActive() async {
     _isActive = true;
+    // Ask for the notification permission here: it is the single point every
+    // acquisition flow goes through, and the alert must work in background.
+    unawaited(DisconnectionNotifications.initialize());
     if (Platform.isAndroid) {
       _heartbeat ??= Timer.periodic(const Duration(seconds: 5), (_) {
         unawaited(AcquisitionRecoveryStore.heartbeat().catchError((_) {}));
@@ -211,6 +216,8 @@ class _ActiveAcquisitionRuntime {
     _resume = null;
     _heartbeat?.cancel();
     _heartbeat = null;
+    // Single exit point of every acquisition flow: drop pending alerts.
+    unawaited(DisconnectionNotifications.clearAll());
   }
 
   static void beginStopping() {
@@ -1279,6 +1286,40 @@ class _BleAutoReconnectCoordinator {
   void _notify() {
     onStateChanged?.call();
   }
+}
+
+/// Runs [action] now if no frame is being built, otherwise right after it.
+/// A manager listener can fire while the widget tree is locked (e.g. a page
+/// dispose that calls cancelAutomaticBleReconnect -> notifyListeners): a
+/// setState there throws in debug and is silently lost in release. Deferring
+/// always is wrong too: addPostFrameCallback alone does not schedule a frame.
+void _runOutsideBuildPhase(VoidCallback action) {
+  final phase = SchedulerBinding.instance.schedulerPhase;
+  if (phase == SchedulerPhase.idle ||
+      phase == SchedulerPhase.postFrameCallbacks) {
+    action();
+    return;
+  }
+
+  SchedulerBinding.instance.addPostFrameCallback((_) => action());
+}
+
+/// Anchor of the iOS share sheet: share_plus on iOS requires a non-empty
+/// rectangle (ignored on Android).
+Rect _shareOriginFor(BuildContext context) {
+  final renderObject = context.findRenderObject();
+  if (renderObject is RenderBox &&
+      renderObject.hasSize &&
+      !renderObject.size.isEmpty) {
+    return renderObject.localToGlobal(Offset.zero) & renderObject.size;
+  }
+
+  final screenSize = MediaQuery.sizeOf(context);
+  return Rect.fromCenter(
+    center: Offset(screenSize.width / 2, screenSize.height / 2),
+    width: 1,
+    height: 1,
+  );
 }
 
 String _normalizeDeviceNameForReconnect(String value) {
@@ -2654,7 +2695,17 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
   }
 
   Future<void> _activateAndroidBackgroundSupport() async {
-    if (!_acquisitionStarted || !Platform.isAndroid) {
+    if (!_acquisitionStarted) {
+      return;
+    }
+
+    // iOS: no foreground service (the app stays alive in background through
+    // UIBackgroundModes bluetooth-central), but the runtime must still be
+    // marked active, otherwise refreshAfterResume never runs on resume.
+    if (!Platform.isAndroid) {
+      _ActiveAcquisitionRuntime.registerMultiDeviceManager(this);
+      await _persistSession();
+      await _ActiveAcquisitionRuntime.markActive();
       return;
     }
 
@@ -2827,6 +2878,14 @@ class _MultiDeviceSessionManager extends ChangeNotifier {
       session.environmentalV2NotificationsStarted = false;
     }
 
+    // iOS only: in background the haptic APIs are blocked, so a local
+    // notification is the only alert (no-op on Android).
+    unawaited(
+      DisconnectionNotifications.showDisconnected(
+        session.displayName,
+        appInForeground: _ActiveAcquisitionRuntime.isForegroundVisible,
+      ),
+    );
     unawaited(
       AndroidAcquisitionForegroundService.showBleDisconnectionAlert(
         session.displayName,
@@ -3892,11 +3951,11 @@ class _BluetoothScanningPageState extends State<BluetoothScanningPage> {
   }
 
   void _handleSessionManagerChanged() {
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {});
+    _runOutsideBuildPhase(() {
+      if (mounted) {
+        setState(() {});
+      }
+    });
   }
 
   void _listenToScanState() {
@@ -4876,11 +4935,11 @@ class _MultiDeviceConfigurationPageState
   }
 
   void _handleManagerChanged() {
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {});
+    _runOutsideBuildPhase(() {
+      if (mounted) {
+        setState(() {});
+      }
+    });
   }
 
   Future<void> _openSessionConfiguration(
@@ -5067,9 +5126,11 @@ class _MultiDeviceAcquisitionInitializationPageState
   }
 
   void _handleManagerChanged() {
-    if (mounted && _isInitializing) {
-      setState(() {});
-    }
+    _runOutsideBuildPhase(() {
+      if (mounted && _isInitializing) {
+        setState(() {});
+      }
+    });
   }
 
   Future<void> _startInitialization() async {
@@ -5290,26 +5351,25 @@ class _MultiDeviceAcquisitionPageState
   }
 
   void _handleManagerChanged() {
-    if (!mounted) {
-      return;
-    }
-
-    setState(() {});
-    _syncBleDisconnectionAlert();
+    _runOutsideBuildPhase(() {
+      if (!mounted) {
+        return;
+      }
+      setState(() {});
+      _syncBleDisconnectionAlert();
+    });
   }
 
   /// The disconnection alert is a panel of this page, not a dialog over it:
   /// the app stays usable while a device is disconnected.
   bool get _isBleAlertVisible {
-    return Platform.isAndroid &&
-        !widget.manager.isStopping &&
-        _visibleBleAlertSessions.isNotEmpty;
+    return !widget.manager.isStopping && _visibleBleAlertSessions.isNotEmpty;
   }
 
   /// Vibration of the disconnection alert: every 5 s while the panel is on
   /// the screen.
   void _syncBleDisconnectionAlert() {
-    if (!mounted || !Platform.isAndroid) {
+    if (!mounted) {
       return;
     }
 
@@ -5383,12 +5443,13 @@ class _MultiDeviceAcquisitionPageState
   }
 
   void _playBleAlertCue() {
-    if (!Platform.isAndroid) {
-      return;
+    // Vibration only, no sound. Panel and vibration are Flutter-only and work
+    // on iOS too; only the native Android vibration is platform-specific.
+    if (Platform.isAndroid) {
+      unawaited(
+        AndroidAcquisitionForegroundService.vibrateBleDisconnectionAlert(),
+      );
     }
-
-    // Vibration only, no sound.
-    unawaited(AndroidAcquisitionForegroundService.vibrateBleDisconnectionAlert());
     unawaited(HapticFeedback.vibrate().catchError((_) {}));
   }
 
@@ -6430,7 +6491,9 @@ class _MultiDeviceAcquisitionCompletedPage extends StatelessWidget {
 
   Future<void> _downloadData(BuildContext context) async {
     try {
-      await csvLogger.exportToDownloadsOrShare();
+      await csvLogger.exportToDownloadsOrShare(
+        sharePositionOrigin: _shareOriginFor(context),
+      );
       if (!context.mounted) {
         return;
       }
@@ -6438,7 +6501,8 @@ class _MultiDeviceAcquisitionCompletedPage extends StatelessWidget {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('CSV file saved successfully')),
       );
-    } catch (_) {
+    } catch (error, stackTrace) {
+      debugPrint('CSV export failed: $error\n$stackTrace');
       if (!context.mounted) {
         return;
       }
